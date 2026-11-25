@@ -2,17 +2,23 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .blueprint import BookBlueprint, VolumeSpec
 from .checker import AITicChecker
 from .compiler import PromptCompiler
+from .continuity import (
+    AdjacentChapterSlice,
+    extract_adjacent_slice,
+    run_deterministic_continuity_check,
+)
 from .contracts import (
     SSE_CHAPTER_ATTEMPT,
     SSE_CHAPTER_STARTED,
@@ -33,6 +39,7 @@ from .critic_polisher import (
     TomatoCriticPolisher,
 )
 from .judge import PairwiseJudge
+from .ledger_audit import run_deterministic_ledger_check
 from .llm.base import LLMError, LLMProvider, LLMRequest, LLMStreamTruncatedError
 from .llm.router import RoleModelRouter
 from .memory import MemoryMigrationError, MemoryPyramid, migrate_legacy_memory
@@ -219,8 +226,11 @@ class ConsecutiveGateFailureBrakeError(ProductionGateFailure):
         self.consecutive_failures: int = int(consecutive_failures)
 
 
+ARC_REVIEW_PENDING_REPAIR_FILENAME: str = "arc_review_pending_repair.json"
+
+
 class ArcReviewBrakeError(ProductionGateFailure):
-    """Raised when cross-model volume arc review returns verdict == 'FAIL'."""
+    """Raised when cross-model volume arc review returns verdict == 'FAIL' or pending repair lock blocks continuation."""
 
     def __init__(
         self,
@@ -229,11 +239,172 @@ class ArcReviewBrakeError(ProductionGateFailure):
         chapter: int = 0,
         verdict: Optional[Any] = None,
         audit_file: str = "",
+        repair_plan_file: str = "",
+        target_chapters: Optional[Sequence[int]] = None,
     ) -> None:
         super().__init__(message)
         self.chapter: int = int(chapter)
         self.verdict = verdict
         self.audit_file: str = str(audit_file)
+        self.repair_plan_file: str = str(repair_plan_file)
+        self.target_chapters: List[int] = [int(c) for c in (target_chapters or [])]
+
+
+def load_arc_review_pending_repairs(audit_dir: str | Path) -> Dict[str, Any]:
+    """Load persistent arc-review pending repair lock registry (fails loudly if corrupted)."""
+    audit_path = Path(audit_dir).resolve()
+    lock_path = audit_path / ARC_REVIEW_PENDING_REPAIR_FILENAME
+    if not lock_path.exists():
+        return {"pending": {}, "updated_at": ""}
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Arc review pending repair registry '{lock_path}' is corrupted: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("pending"), dict):
+        raise ValueError(
+            f"Arc review pending repair registry '{lock_path}' must be a JSON object with a 'pending' dict."
+        )
+    return data
+
+
+def _record_arc_review_pending_repair(
+    audit_dir: Path,
+    *,
+    arc_record: Mapping[str, Any],
+    repair_plan_path: Path,
+    target_chapters: Sequence[int],
+) -> Path:
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    registry = load_arc_review_pending_repairs(audit_dir)
+    cp = int(arc_record["chapter"])
+    now_iso = str(arc_record.get("recorded_at") or _now_shanghai_iso())
+    registry["pending"][str(cp)] = {
+        "checkpoint_chapter": cp,
+        "volume_index": int(arc_record.get("volume_index", 1)),
+        "reviewed_chapters": [int(c) for c in (arc_record.get("reviewed_chapters") or [])],
+        "target_chapters": [int(c) for c in target_chapters],
+        "problems": list(arc_record.get("problems") or []),
+        "summary": str(arc_record.get("summary") or ""),
+        "audit_file": str(arc_record.get("audit_file") or ""),
+        "repair_plan_file": str(repair_plan_path),
+        "recorded_at": now_iso,
+    }
+    registry["updated_at"] = now_iso
+    lock_path = audit_dir / ARC_REVIEW_PENDING_REPAIR_FILENAME
+    _write_json_atomic(lock_path, registry)
+    return lock_path
+
+
+def clear_arc_review_pending_repair(audit_dir: str | Path, checkpoint_chapter: int) -> bool:
+    """Clear a resolved arc-review pending repair entry after recheck PASS."""
+    if isinstance(checkpoint_chapter, bool) or not isinstance(checkpoint_chapter, int) or checkpoint_chapter < 1:
+        raise ValueError(f"checkpoint_chapter must be int >= 1, got {checkpoint_chapter!r}.")
+    audit_path = Path(audit_dir).resolve()
+    lock_path = audit_path / ARC_REVIEW_PENDING_REPAIR_FILENAME
+    if not lock_path.exists():
+        return False
+    registry = load_arc_review_pending_repairs(audit_path)
+    key = str(checkpoint_chapter)
+    if key not in registry["pending"]:
+        return False
+    registry["pending"].pop(key, None)
+    registry["updated_at"] = _now_shanghai_iso()
+    _write_json_atomic(lock_path, registry)
+    return True
+
+
+def assert_no_blocking_arc_review_pending_repair(audit_dir: str | Path, chapter: int) -> None:
+    """Block advancing past any unresolved arc-review FAIL checkpoint (prevents resume=True bypass)."""
+    if isinstance(chapter, bool) or not isinstance(chapter, int) or chapter < 1:
+        raise ValueError(f"chapter must be int >= 1, got {chapter!r}.")
+    registry = load_arc_review_pending_repairs(audit_dir)
+    pending = registry.get("pending") or {}
+    blocking: List[Tuple[int, Dict[str, Any]]] = []
+    for k, entry in pending.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid pending arc-review entry for key {k!r} in '{audit_dir}'.")
+        cp = entry.get("checkpoint_chapter")
+        if isinstance(cp, bool) or not isinstance(cp, int) or cp < 1:
+            raise ValueError(f"Invalid checkpoint_chapter {cp!r} in arc_review_pending_repair.json.")
+        if cp < chapter:
+            blocking.append((cp, entry))
+    if blocking:
+        blocking.sort(key=lambda pair: pair[0])
+        cp, entry = blocking[0]
+        targets = [int(c) for c in (entry.get("target_chapters") or [])]
+        repair_plan_file = str(entry.get("repair_plan_file") or "")
+        audit_file = str(entry.get("audit_file") or "")
+        raise ArcReviewBrakeError(
+            f"禁止跳过未解决的阶段审待修锁继续生成第 {chapter:04d} 章："
+            f"第 {cp:04d} 章阶段审为 FAIL（待修章号={targets}，返修单='{repair_plan_file}'）。"
+            "请先完成返修并重跑 arc-check 拿到 PASS 解锁后再续写。",
+            chapter=cp,
+            verdict=entry,
+            audit_file=audit_file,
+            repair_plan_file=repair_plan_file,
+            target_chapters=targets,
+        )
+
+
+def rebuild_manuscript_artifacts(
+    project: NovelProject,
+    output_dir: str | Path,
+    *,
+    chapters_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Assemble and atomically write ``manuscript_pure.txt`` and ``manuscript_reader.md`` from disk chapters."""
+    out_path = Path(output_dir).resolve()
+    ch_dir = Path(chapters_dir).resolve() if chapters_dir is not None else (out_path / "chapters")
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    scene_map_all = {s.chapter: s for s in project.scenes}
+    all_on_disk = _scan_completed_chapters(ch_dir)
+    pure_parts: List[str] = []
+    reader_parts: List[str] = [
+        f"# 《{project.meta.title}》\n\n> {project.meta.synopsis}\n"
+    ]
+    for ch_no, ch_file in all_on_disk:
+        body = ch_file.read_text(encoding="utf-8")
+        pure_parts.append(body)
+        meta_path = _chapter_meta_path(ch_dir, ch_no)
+        meta: Dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Chapter {ch_no:04d} metadata file '{meta_path}' is corrupted: {exc}"
+                ) from exc
+        sc = scene_map_all.get(ch_no)
+        title_part = str(
+            meta.get("public_title")
+            or (sc.public_title if sc else "")
+            or (sc.internal_title if sc else "")
+        ).strip()
+        heading = f"## 第 {ch_no} 章 {title_part}".strip()
+        reader_parts.append(f"{heading}\n\n{body}\n")
+
+    manuscript_pure_path = out_path / "manuscript_pure.txt"
+    _write_text_atomic(
+        manuscript_pure_path,
+        ("\n\n".join(pure_parts) + "\n") if pure_parts else "",
+    )
+
+    manuscript_reader_path = out_path / "manuscript_reader.md"
+    _write_text_atomic(
+        manuscript_reader_path,
+        "\n\n".join(reader_parts),
+    )
+
+    return {
+        "manuscript_pure": str(manuscript_pure_path),
+        "manuscript_reader": str(manuscript_reader_path),
+        "completed_chapters": [ch_no for ch_no, _ in all_on_disk],
+    }
 
 
 class MissingPredecessorSnapshotError(RuntimeError):
@@ -404,6 +575,8 @@ class NovelGenerationEngine:
         max_consecutive_failures: int = 2,
         volume_health_judge: Optional[PairwiseJudge] = None,
         enforce_volume_health_gate: Optional[bool] = None,
+        continuity_judge: Optional[PairwiseJudge] = None,
+        enforce_continuity_gate: Optional[bool] = None,
     ) -> None:
         if blueprint is not None and not isinstance(blueprint, BookBlueprint):
             raise ValueError(
@@ -425,6 +598,25 @@ class NovelGenerationEngine:
                 "volume_health_judge must be a PairwiseJudge instance or None, "
                 f"got {type(volume_health_judge).__name__}."
             )
+        if continuity_judge is not None and not isinstance(continuity_judge, PairwiseJudge):
+            raise ValueError(
+                "continuity_judge must be a PairwiseJudge instance or None, "
+                f"got {type(continuity_judge).__name__}."
+            )
+        if enforce_continuity_gate is not None and not isinstance(enforce_continuity_gate, bool):
+            raise ValueError(
+                "enforce_continuity_gate must be a bool or None, "
+                f"got {type(enforce_continuity_gate).__name__}."
+            )
+        if enforce_continuity_gate is True and continuity_judge is None:
+            raise ValueError(
+                "enforce_continuity_gate=True requires continuity_judge to be provided."
+            )
+        effective_enforce_continuity_gate = (
+            bool(enforce_continuity_gate)
+            if enforce_continuity_gate is not None
+            else bool(continuity_judge is not None)
+        )
         if enforce_volume_health_gate is not None and not isinstance(
             enforce_volume_health_gate, bool
         ):
@@ -523,6 +715,8 @@ class NovelGenerationEngine:
         self.max_consecutive_failures: int = validated_max_consecutive
         self.enforce_volume_health_gate: bool = effective_enforce_volume_health_gate
         self.volume_health_judge: Optional[PairwiseJudge] = resolved_volume_health_judge
+        self.continuity_judge: Optional[PairwiseJudge] = continuity_judge
+        self.enforce_continuity_gate: bool = effective_enforce_continuity_gate
         self.incidents: List[ProductionIncident] = []
 
     def _emit(
@@ -675,12 +869,33 @@ class NovelGenerationEngine:
         review_texts = [
             ch_path.read_text(encoding="utf-8").strip() for _, ch_path in completed_pairs
         ]
-        verdict = self.arc_judge.arc_review(review_texts, vol_spec.to_dict())
+        arc_review_fn = self.arc_judge.arc_review
+        if isinstance(self.arc_judge, PairwiseJudge):
+            verdict = arc_review_fn(
+                review_texts,
+                vol_spec.to_dict(),
+                chapter_numbers=reviewed_chapters,
+            )
+        else:
+            sig = inspect.signature(arc_review_fn)
+            accepts_ch_nums = "chapter_numbers" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_ch_nums:
+                verdict = arc_review_fn(
+                    review_texts,
+                    vol_spec.to_dict(),
+                    chapter_numbers=reviewed_chapters,
+                )
+            else:
+                verdict = arc_review_fn(review_texts, vol_spec.to_dict())
         verdict_val = str(getattr(verdict, "verdict", "") or "").strip()
         if verdict_val not in ("PASS", "FAIL"):
             raise ValueError(
                 f"arc_judge.arc_review returned unexpected verdict {verdict_val!r}; expected 'PASS' or 'FAIL'."
             )
+        problems = list(getattr(verdict, "problems", []))
+        recorded_at = _now_shanghai_iso()
         arc_audit_path = audit_dir / f"arc_review_ch{scene.chapter:04d}.json"
         arc_record: Dict[str, Any] = {
             "chapter": scene.chapter,
@@ -690,12 +905,57 @@ class NovelGenerationEngine:
             "judge_model": str(getattr(self.arc_judge, "judge_model", "") or ""),
             "writer_model": str(getattr(self.arc_judge, "writer_model", "") or ""),
             "verdict": verdict_val,
-            "problems": list(getattr(verdict, "problems", [])),
+            "problems": problems,
             "summary": str(getattr(verdict, "summary", "")),
             "raw_response": str(getattr(verdict, "raw_response", "")),
             "audit_file": str(arc_audit_path),
-            "recorded_at": _now_shanghai_iso(),
+            "recorded_at": recorded_at,
         }
+
+        if verdict_val == "FAIL":
+            reviewed_set = set(reviewed_chapters)
+            collected_targets: List[int] = []
+            for prob in problems:
+                if isinstance(prob, Mapping):
+                    for ch_item in (prob.get("chapters") or []):
+                        if (
+                            not isinstance(ch_item, bool)
+                            and isinstance(ch_item, int)
+                            and ch_item in reviewed_set
+                            and ch_item not in collected_targets
+                        ):
+                            collected_targets.append(ch_item)
+            target_chapters = sorted(collected_targets) if collected_targets else list(reviewed_chapters)
+            repair_plan_path = audit_dir / f"arc_review_repair_ch{scene.chapter:04d}.json"
+            chapters_csv = ",".join(str(c) for c in target_chapters)
+            repair_plan_payload: Dict[str, Any] = {
+                "checkpoint_chapter": scene.chapter,
+                "volume_index": vol_spec.index,
+                "volume_title": vol_spec.title,
+                "reviewed_chapters": reviewed_chapters,
+                "target_chapters": target_chapters,
+                "problems": problems,
+                "summary": arc_record["summary"],
+                "audit_file": str(arc_audit_path),
+                "recommended_command": (
+                    f"xiaoshuo-bot repair --project <project_dir> --output {self.output_dir} "
+                    f"--chapters {chapters_csv} --recheck-arc {scene.chapter}"
+                ),
+                "recorded_at": recorded_at,
+            }
+            _write_json_atomic(repair_plan_path, repair_plan_payload)
+            lock_path = _record_arc_review_pending_repair(
+                audit_dir,
+                arc_record=arc_record,
+                repair_plan_path=repair_plan_path,
+                target_chapters=target_chapters,
+            )
+            arc_record["target_chapters"] = target_chapters
+            arc_record["repair_plan_file"] = str(repair_plan_path)
+            arc_record["pending_repair_lock_file"] = str(lock_path)
+        else:
+            clear_arc_review_pending_repair(audit_dir, scene.chapter)
+
         _write_json_atomic(arc_audit_path, arc_record)
         return arc_record
 
@@ -705,6 +965,7 @@ class NovelGenerationEngine:
         vol_spec: VolumeSpec,
         chapters_dir: Path,
         audit_dir: Path,
+        snapshots_dir: Optional[Path] = None,
     ) -> VolumeHealthReport:
         if self.blueprint is None or self.volume_health_judge is None:
             raise ValueError(
@@ -746,6 +1007,12 @@ class NovelGenerationEngine:
                         if prev_text:
                             prior_chapters.append((ch_no, prev_text))
 
+        resolved_snapshots_dir = snapshots_dir
+        if resolved_snapshots_dir is None:
+            candidate_snaps = self.output_dir / "snapshots"
+            if candidate_snaps.is_dir():
+                resolved_snapshots_dir = candidate_snaps
+
         return run_volume_health_check(
             volume_spec=vol_spec,
             chapters=vol_chapters,
@@ -757,6 +1024,9 @@ class NovelGenerationEngine:
             prev_volume_spec=prev_vol,
             core_selling_point_keywords=self.core_selling_point_keywords,
             prior_volume_chapters=prior_chapters or None,
+            checker=self.checker,
+            chapters_dir=chapters_dir,
+            snapshots_dir=resolved_snapshots_dir,
         )
 
     def _try_load_passed_volume_health_report(
@@ -977,6 +1247,126 @@ class NovelGenerationEngine:
         )
         return state_diff
 
+    def _evaluate_ledger_and_continuity_gates(
+        self,
+        *,
+        scene: SceneOutline,
+        candidate_text: str,
+        chapters_dir: Path,
+        audit_dir: Path,
+        attempt: int,
+        scene_map_all: Mapping[int, SceneOutline],
+        skip_recent_chapters: Optional[AbstractSet[int]] = None,
+        run_semantic_continuity: bool = True,
+    ) -> List[Violation]:
+        """Run deterministic ledger-vs-prose precheck, deterministic continuity precheck, and optional strong-judge continuity gate."""
+        violations: List[Violation] = []
+        eff_track = str(getattr(self.project.meta, "contract_track", "legacy") or "legacy")
+
+        # 1. Deterministic single-chapter ledger-vs-prose precheck (0 tokens)
+        if scene.ledger_mutations and eff_track != "legacy":
+            ledger_res = run_deterministic_ledger_check(
+                scene,
+                candidate_text,
+                character_names=self.project.characters,
+            )
+            for flag in ledger_res.critical_flags:
+                violations.append(
+                    Violation(
+                        rule_id=flag.rule_id,
+                        category="LEDGER_CONSISTENCY",
+                        severity="CRITICAL",
+                        matched_text=flag.message[:300],
+                        line_number=1,
+                        context_snippet=flag.message[:300],
+                        fix_hint=(
+                            f"账实一致性预检未通过（{flag.rule_id}）：{flag.message}。"
+                            "请确保正文真实写出对应的收支、传播或消债事件后再提交。"
+                        ),
+                    )
+                )
+
+        # 2. Adjacent-chapter continuity precheck (0 tokens) + optional cross-family strong judge
+        adj_slice: Optional[AdjacentChapterSlice] = None
+        prev_ch = scene.chapter - 1
+        if (
+            scene.chapter > 1
+            and (skip_recent_chapters is None or prev_ch not in skip_recent_chapters)
+        ):
+            prev_path = resolve_chapter_path(chapters_dir, prev_ch)
+            if prev_path is not None and prev_path.is_file():
+                prev_text = prev_path.read_text(encoding="utf-8").strip()
+                if prev_text:
+                    adj_slice = extract_adjacent_slice(
+                        prev_chapter=prev_ch,
+                        prev_text=prev_text,
+                        next_chapter=scene.chapter,
+                        next_text=candidate_text,
+                        prev_scene=scene_map_all.get(prev_ch),
+                        next_scene=scene,
+                    )
+
+        det_cont_critical = False
+        if adj_slice is not None and eff_track != "legacy":
+            det_cont = run_deterministic_continuity_check(adj_slice)
+            for ci in det_cont.issues:
+                if str(ci.severity).upper() == "CRITICAL":
+                    det_cont_critical = True
+                    violations.append(
+                        Violation(
+                            rule_id=ci.rule_id,
+                            category="CONTINUITY_VIOLATION",
+                            severity="CRITICAL",
+                            matched_text=ci.evidence[:300],
+                            line_number=1,
+                            context_snippet=ci.evidence[:300],
+                            fix_hint=ci.repair_hint or f"修复第 {prev_ch}→{scene.chapter} 章衔接冲突（{ci.rule_id}）",
+                        )
+                    )
+
+        if (
+            run_semantic_continuity
+            and not det_cont_critical
+            and not violations
+            and adj_slice is not None
+            and self.enforce_continuity_gate
+            and self.continuity_judge is not None
+        ):
+            cr = self.continuity_judge.continuity_review([adj_slice])
+            _write_json_atomic(
+                audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_continuity.json",
+                {
+                    "prev_chapter": prev_ch,
+                    "next_chapter": scene.chapter,
+                    "attempt": attempt,
+                    "verdict": cr.verdict,
+                    "issues": list(cr.issues),
+                    "summary": cr.summary,
+                },
+            )
+            if cr.verdict == "FAIL":
+                blocking_items = [
+                    it for it in cr.issues if str(it.get("severity", "")).upper() in ("P0", "P1")
+                ] or list(cr.issues)
+                for it in blocking_items:
+                    dim = str(it.get("dimension") or "continuity")
+                    sev = str(it.get("severity") or "P0")
+                    ev = str(it.get("evidence") or cr.summary)
+                    hint = str(it.get("repair_hint") or "修复相邻章人物位置/时间线/道具/钩子衔接断层")
+                    violations.append(
+                        Violation(
+                            rule_id="CONT_001",
+                            category="CONTINUITY_VIOLATION",
+                            severity="CRITICAL",
+                            matched_text=f"[{sev}/{dim}] {ev}"[:300],
+                            line_number=1,
+                            context_snippet=ev[:300],
+                            fix_hint=f"跨模型衔接门禁拦截（{sev}/{dim}）：{hint}",
+                        )
+                    )
+
+        return violations
+
     def run(
         self,
         target_chapters: Optional[List[int]] = None,
@@ -987,7 +1377,19 @@ class NovelGenerationEngine:
         trial_checkpoint_interval: Optional[int] = None,
         brake_on_consecutive_failures: bool = False,
         strict_arc_review: bool = True,
+        repair_context_by_chapter: Optional[Mapping[int, Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        if not isinstance(strict_arc_review, bool):
+            raise ValueError(
+                f"strict_arc_review must be a bool, got {type(strict_arc_review).__name__}."
+            )
+        if repair_context_by_chapter is not None and not isinstance(
+            repair_context_by_chapter, Mapping
+        ):
+            raise ValueError(
+                "repair_context_by_chapter must be a Mapping[int, Mapping[str, Any]] or None, "
+                f"got {type(repair_context_by_chapter).__name__}."
+            )
         effective_checkpoint_interval: Optional[int] = (
             _validate_positive_int(
                 trial_checkpoint_interval, name="trial_checkpoint_interval"
@@ -995,6 +1397,41 @@ class NovelGenerationEngine:
             if trial_checkpoint_interval is not None
             else self.trial_checkpoint_interval
         )
+
+        target_set = set(target_chapters) if target_chapters is not None else None
+        scenes = sorted(
+            [s for s in self.project.scenes if target_set is None or s.chapter in target_set],
+            key=lambda s: s.chapter,
+        )
+        if target_chapters is not None and not scenes:
+            raise ValueError(
+                f"No matching scenes found for target_chapters={target_chapters!r}"
+            )
+
+        # Hard-block strict_arc_review=False unless every reachable arc-review checkpoint
+        # halts immediately at the identical trial_checkpoint_interval without writing a next chapter.
+        if (
+            not strict_arc_review
+            and self.arc_judge is not None
+            and self.blueprint is not None
+        ):
+            for idx, sc in enumerate(scenes):
+                hits_arc = (sc.chapter % self.arc_review_interval == 0)
+                halts_here = (
+                    effective_checkpoint_interval is not None
+                    and sc.chapter % effective_checkpoint_interval == 0
+                )
+                if hits_arc and not halts_here:
+                    raise ValueError(
+                        "strict_arc_review=False is forbidden unless the arc-review checkpoint "
+                        f"at chapter {sc.chapter} also halts immediately at trial_checkpoint_interval "
+                        f"(got arc_review_interval={self.arc_review_interval}, "
+                        f"trial_checkpoint_interval={effective_checkpoint_interval!r}). "
+                        "阶段审严禁放行后续章节。"
+                    )
+                if halts_here:
+                    # Run will pause cleanly at this chapter; subsequent chapters won't be executed.
+                    break
 
         chapters_dir = self.output_dir / "chapters"
         audit_dir = self.output_dir / "audit"
@@ -1024,16 +1461,6 @@ class NovelGenerationEngine:
             if not mem0.exists():
                 self.memory.save(mem0)
 
-        target_set = set(target_chapters) if target_chapters is not None else None
-        scenes = sorted(
-            [s for s in self.project.scenes if target_set is None or s.chapter in target_set],
-            key=lambda s: s.chapter,
-        )
-        if target_chapters is not None and not scenes:
-            raise ValueError(
-                f"No matching scenes found for target_chapters={target_chapters!r}"
-            )
-
         chapter_summaries: List[Dict[str, Any]] = []
         consecutive_failures: int = 0
         failed_chapters: List[int] = []
@@ -1048,6 +1475,9 @@ class NovelGenerationEngine:
 
         try:
             for scene in scenes:
+                # 0-token anti-bypass guard: block advancing past any unresolved arc-review FAIL lock
+                assert_no_blocking_arc_review_pending_repair(audit_dir, scene.chapter)
+
                 scene_vol_spec: Optional[VolumeSpec] = None
                 if self.enforce_volume_health_gate:
                     scene_vol_spec = self._resolve_blueprint_volume(scene)
@@ -1186,6 +1616,11 @@ class NovelGenerationEngine:
                     self.state.chapter_hashes.pop(scene.chapter, None)
 
                 try:
+                    ch_repair_ctx = (
+                        repair_context_by_chapter.get(scene.chapter)
+                        if repair_context_by_chapter is not None
+                        else None
+                    )
                     ch_result = self._run_single_chapter(
                         scene=scene,
                         chapters_dir=chapters_dir,
@@ -1197,6 +1632,8 @@ class NovelGenerationEngine:
                         skip_recent_chapters=(
                             failed_chapter_set if brake_on_consecutive_failures else None
                         ),
+                        repair_context=ch_repair_ctx,
+                        scene_map_all=scene_map_all,
                     )
                 except ProductionGateFailure as exc:
                     if not brake_on_consecutive_failures:
@@ -1245,15 +1682,23 @@ class NovelGenerationEngine:
                         f"verdict={arc_record['verdict']} (problems={len(arc_record['problems'])})",
                         flush=True,
                     )
-                    if arc_record["verdict"] == "FAIL" and strict_arc_review:
-                        raise ArcReviewBrakeError(
-                            f"Arc review brake triggered at chapter {scene.chapter:04d} "
-                            f"(verdict=FAIL, problems={len(arc_record['problems'])}): "
-                            f"{arc_record['summary']}",
-                            chapter=scene.chapter,
-                            verdict=arc_record,
-                            audit_file=str(arc_record["audit_file"]),
+                    if arc_record["verdict"] == "FAIL":
+                        halts_at_same_chapter = (
+                            effective_checkpoint_interval is not None
+                            and scene.chapter % effective_checkpoint_interval == 0
                         )
+                        if strict_arc_review or not halts_at_same_chapter:
+                            raise ArcReviewBrakeError(
+                                f"Arc review brake triggered at chapter {scene.chapter:04d} "
+                                f"(verdict=FAIL, problems={len(arc_record['problems'])}, "
+                                f"target_chapters={arc_record.get('target_chapters', [])}): "
+                                f"{arc_record['summary']}",
+                                chapter=scene.chapter,
+                                verdict=arc_record,
+                                audit_file=str(arc_record["audit_file"]),
+                                repair_plan_file=str(arc_record.get("repair_plan_file") or ""),
+                                target_chapters=arc_record.get("target_chapters"),
+                            )
 
                 if (
                     self.enforce_volume_health_gate
@@ -1288,35 +1733,14 @@ class NovelGenerationEngine:
         finished_at = _now_shanghai_iso()
 
         # Assemble full manuscript across ALL completed chapters on disk sorted by chapter number
-        all_on_disk = _scan_completed_chapters(chapters_dir)
-        pure_parts: List[str] = []
-        reader_parts: List[str] = [
-            f"# 《{self.project.meta.title}》\n\n> {self.project.meta.synopsis}\n"
-        ]
-        for ch_no, ch_file in all_on_disk:
-            body = ch_file.read_text(encoding="utf-8")
-            pure_parts.append(body)
-            meta = self._load_chapter_meta(chapters_dir, ch_no)
-            sc = scene_map_all.get(ch_no)
-            title_part = str(
-                meta.get("public_title")
-                or (sc.public_title if sc else "")
-                or (sc.internal_title if sc else "")
-            ).strip()
-            heading = f"## 第 {ch_no} 章 {title_part}".strip()
-            reader_parts.append(f"{heading}\n\n{body}\n")
-
-        manuscript_pure_path = self.output_dir / "manuscript_pure.txt"
-        _write_text_atomic(
-            manuscript_pure_path,
-            ("\n\n".join(pure_parts) + "\n") if pure_parts else "",
+        rebuilt = rebuild_manuscript_artifacts(
+            self.project,
+            self.output_dir,
+            chapters_dir=chapters_dir,
         )
-
-        manuscript_reader_path = self.output_dir / "manuscript_reader.md"
-        _write_text_atomic(
-            manuscript_reader_path,
-            "\n\n".join(reader_parts),
-        )
+        manuscript_pure_path = Path(rebuilt["manuscript_pure"])
+        manuscript_reader_path = Path(rebuilt["manuscript_reader"])
+        all_completed_chapters = list(rebuilt["completed_chapters"])
 
         total_chars = sum(c["char_count"] for c in chapter_summaries)
         all_gates_ok = (
@@ -1330,7 +1754,7 @@ class NovelGenerationEngine:
             "finished_at": finished_at,
             "timezone": "Asia/Shanghai",
             "chapter_count": len(chapter_summaries),
-            "all_completed_chapters_on_disk": [ch_no for ch_no, _ in all_on_disk],
+            "all_completed_chapters_on_disk": all_completed_chapters,
             "total_chars": total_chars,
             "total_incidents_detected": len(self.incidents),
             "all_gates_passed": all_gates_ok,
@@ -1402,7 +1826,25 @@ class NovelGenerationEngine:
         run_stamp: str,
         on_progress: Optional[ProgressCallback] = None,
         skip_recent_chapters: Optional[AbstractSet[int]] = None,
+        repair_context: Optional[Mapping[str, Any]] = None,
+        scene_map_all: Optional[Mapping[int, SceneOutline]] = None,
     ) -> Dict[str, Any]:
+        eff_scene_map = scene_map_all if scene_map_all is not None else {s.chapter: s for s in self.project.scenes}
+        prev_ending_constraint = (
+            repair_context.get("prev_chapter_ending_constraint")
+            if repair_context is not None
+            else None
+        )
+        next_opening_constraint = (
+            repair_context.get("next_chapter_opening_constraint")
+            if repair_context is not None
+            else None
+        )
+        repair_directives = (
+            repair_context.get("repair_directives")
+            if repair_context is not None
+            else None
+        )
         max_attempts = self.project.meta.max_rewrite_retries + 1
         due_fs = self.state.get_due_foreshadows(scene.chapter)
         plant_fs = self.state.get_plant_foreshadows(scene.chapter)
@@ -1473,6 +1915,9 @@ class NovelGenerationEngine:
             self.state,
             memory_pyramid=self.memory,
             recent_chapter_texts=recent_chapter_texts,
+            prev_chapter_ending_constraint=prev_ending_constraint,
+            next_chapter_opening_constraint=next_opening_constraint,
+            repair_directives=repair_directives,
         )
         _write_text_atomic(
             audit_dir / f"ch{scene.chapter:04d}_compiled_prompt.md",
@@ -1521,6 +1966,9 @@ class NovelGenerationEngine:
                     report=last_report,
                     memory_pyramid=self.memory,
                     recent_chapter_texts=recent_chapter_texts,
+                    prev_chapter_ending_constraint=prev_ending_constraint,
+                    next_chapter_opening_constraint=next_opening_constraint,
+                    repair_directives=repair_directives,
                 )
                 _write_text_atomic(
                     audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_rewrite_prompt.md",
@@ -1673,6 +2121,22 @@ class NovelGenerationEngine:
                         "hits": [h.to_dict() for h in l1_hits],
                     },
                 )
+
+            if report.passed:
+                lc_violations = self._evaluate_ledger_and_continuity_gates(
+                    scene=scene,
+                    candidate_text=candidate_text,
+                    chapters_dir=chapters_dir,
+                    audit_dir=audit_dir,
+                    attempt=attempt,
+                    scene_map_all=eff_scene_map,
+                    skip_recent_chapters=skip_recent_chapters,
+                    run_semantic_continuity=True,
+                )
+                if lc_violations:
+                    report.violations.extend(lc_violations)
+                    if any(str(v.severity).upper() == "CRITICAL" for v in lc_violations):
+                        report.passed = False
 
             _write_json_atomic(
                 audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_scan.json",
@@ -1894,6 +2358,31 @@ class NovelGenerationEngine:
                                 )
                                 polish_res = None
                                 polish_l1_hits = None
+
+                        if polish_res is not None:
+                            polish_lc_violations = self._evaluate_ledger_and_continuity_gates(
+                                scene=scene,
+                                candidate_text=polish_res.polished_text,
+                                chapters_dir=chapters_dir,
+                                audit_dir=audit_dir,
+                                attempt=attempt,
+                                scene_map_all=eff_scene_map,
+                                skip_recent_chapters=skip_recent_chapters,
+                                run_semantic_continuity=True,
+                            )
+                            polish_lc_critical = [
+                                v for v in polish_lc_violations if str(v.severity).upper() == "CRITICAL"
+                            ]
+                            if polish_lc_critical:
+                                self._record_degradation(
+                                    scene,
+                                    attempt,
+                                    stage="POLISH_CONTINUITY_OR_LEDGER_GATE",
+                                    exc=RuntimeError(polish_lc_critical[0].matched_text),
+                                    action_taken="Polished text failed ledger/continuity gate -> keeping unpolished gated text",
+                                    incidents_jsonl=incidents_jsonl,
+                                )
+                                polish_res = None
 
                         if polish_res is not None and self.re_evaluate_after_polish:
                             self._emit(
