@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,13 @@ from .contracts import (
 )
 from .cover import generate_cover, generate_cover_for_project
 from .deconstructor import BestsellerDeconstructor
-from .engine import NovelGenerationEngine
+from .engine import (
+    NovelGenerationEngine,
+    _now_shanghai_iso,
+    _record_arc_review_pending_repair,
+    _write_json_atomic,
+    clear_arc_review_pending_repair,
+)
 from .evolution import MotifWeightStore
 from .exporter import export_project_bundle
 from .genres import get_genre, list_genres
@@ -55,6 +62,17 @@ from .loader import load_project
 from .models import ChapterArtifact, resolve_chapter_path
 from .pilot import load_case_summaries, parse_chapters_arg, run_pilot
 from .planner import AutoNovelPlanner
+from .repair import (
+    DEFAULT_MAX_CASCADE_DEPTH,
+    HARD_MAX_CASCADE_DEPTH,
+    REPAIR_EXIT_CONTINUITY_BLOCKED,
+    REPAIR_EXIT_GATE_FAILED,
+    REPAIR_EXIT_OK,
+    RepairContinuityBlockedError,
+    RepairGateError,
+    load_repair_patch_file,
+    repair_chapters,
+)
 from .server import MatrixHTTPServer, create_server
 from .state import WorldStateManager
 from .telegram_bot import TelegramBotConfig, TelegramControlBot
@@ -1840,6 +1858,534 @@ def _cmd_volume_check(args: argparse.Namespace) -> int:
     return 0 if report.verdict == "PASS" else 2
 
 
+def _resolve_cli_judge_provider(
+    args: argparse.Namespace,
+    out_dir: Path,
+    *,
+    ledger_filename: str,
+    explicit_model_attr: str = "model",
+) -> Tuple[LLMProvider, Optional[str]]:
+    wb_catalog = WorkBuddyModelCatalog.from_env(
+        overrides={
+            WORKBUDDY_SLOT_HY4_FLASH: getattr(args, "workbuddy_hy4_flash", None),
+            WORKBUDDY_SLOT_HY4: getattr(args, "workbuddy_hy4", None),
+            WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH: getattr(args, "workbuddy_deepseek_v4_1_flash", None),
+            WORKBUDDY_SLOT_MIMO_V2_6_PRO: getattr(args, "workbuddy_mimo_v2_6_pro", None),
+        }
+    )
+
+    judge_slot = str(getattr(args, "judge_slot", None) or "").strip()
+    explicit_model = str(getattr(args, explicit_model_attr, None) or "").strip()
+    provider_name = str(getattr(args, "provider", "openai") or "openai").strip().lower()
+
+    def _build_ledger() -> UsageBudgetLedger:
+        budget_raw = getattr(args, "daily_budget_limit", None)
+        if budget_raw is None:
+            env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
+            budget_limit = float(env_budget) if env_budget else None
+        else:
+            budget_limit = float(budget_raw)
+        chapter_raw = getattr(args, "daily_chapter_limit", None)
+        if chapter_raw is None:
+            env_chap = os.environ.get("XIAOSHUO_DAILY_CHAPTER_LIMIT", "").strip()
+            chapter_limit = int(env_chap) if env_chap else None
+        else:
+            chapter_limit = int(chapter_raw)
+        ledger_path = _resolve_env_or_arg(
+            getattr(args, "ledger_path", None),
+            "XIAOSHUO_LEDGER_PATH",
+        ) or str(out_dir / "audit" / ledger_filename)
+        return UsageBudgetLedger(
+            daily_budget_limit=budget_limit,
+            daily_chapter_limit=chapter_limit,
+            state_path=ledger_path,
+        )
+
+    if judge_slot:
+        if wb_catalog is None:
+            raise LLMConfigurationError(
+                "--judge-slot requires WorkBuddy model catalog configuration "
+                "(set WORKBUDDY_MODEL_* environment variables or --workbuddy-* flags)."
+            )
+        return _build_workbuddy_slot_provider(
+            args,
+            judge_slot,
+            role="critic",
+            catalog=wb_catalog,
+            ledger=_build_ledger(),
+        )
+    if wb_catalog is not None and not explicit_model and provider_name == "openai":
+        strong_model = wb_catalog.strong_planner_model()
+        slot_map = wb_catalog.slot_to_model()
+        strong_slot = next(
+            (slot for slot, model_id in slot_map.items() if model_id == strong_model),
+            WORKBUDDY_SLOT_MIMO_V2_6_PRO,
+        )
+        return _build_workbuddy_slot_provider(
+            args,
+            strong_slot,
+            role="critic",
+            catalog=wb_catalog,
+            ledger=_build_ledger(),
+        )
+
+    orig_model = getattr(args, "model", None)
+    if explicit_model_attr != "model" and explicit_model:
+        setattr(args, "model", explicit_model)
+    try:
+        provider = _build_text_provider(args)
+    finally:
+        if explicit_model_attr != "model":
+            setattr(args, "model", orig_model)
+    vendor_prefix = "ANTHROPIC" if provider_name == "anthropic" else "OPENAI"
+    resolved_model = (
+        explicit_model
+        or _resolve_env_or_arg(
+            getattr(args, "model", None),
+            "XIAOSHUO_MODEL",
+            f"{vendor_prefix}_MODEL",
+        )
+        or str(getattr(provider, "model", "") or "").strip()
+        or None
+    )
+    return provider, resolved_model
+
+
+def execute_arc_check(
+    *,
+    project_dir: str | Path,
+    output_dir: str | Path,
+    chapter: Optional[int] = None,
+    chapters: Optional[Sequence[int]] = None,
+    arc_review_interval: int = 11,
+    blueprint_path: Optional[str | Path] = None,
+    writer_model: Optional[str] = None,
+    judge: Optional[PairwiseJudge] = None,
+    judge_provider: Optional[LLMProvider] = None,
+    judge_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run cross-family arc review on a chapter window; PASS clears pending lock, FAIL writes repair lock."""
+    if chapter is None and not chapters:
+        raise ValueError("Either chapter or chapters must be provided for arc-check.")
+    if chapter is not None and (isinstance(chapter, bool) or not isinstance(chapter, int) or chapter < 1):
+        raise ValueError(f"chapter must be int >= 1, got {chapter!r}.")
+    if isinstance(arc_review_interval, bool) or not isinstance(arc_review_interval, int) or arc_review_interval < 1:
+        raise ValueError(f"arc_review_interval must be int >= 1, got {arc_review_interval!r}.")
+
+    if chapters is not None:
+        reviewed_chapters = sorted({int(c) for c in chapters})
+        if not reviewed_chapters or any(c < 1 for c in reviewed_chapters):
+            raise ValueError(f"chapters must contain positive integers, got {chapters!r}.")
+        checkpoint_ch = int(chapter) if chapter is not None else reviewed_chapters[-1]
+    else:
+        assert chapter is not None
+        checkpoint_ch = int(chapter)
+        win_start = max(1, checkpoint_ch - arc_review_interval + 1)
+        reviewed_chapters = list(range(win_start, checkpoint_ch + 1))
+
+    proj_path = Path(project_dir).resolve()
+    out_path = Path(output_dir).resolve()
+    if not out_path.is_dir():
+        raise FileNotFoundError(f"Output directory does not exist: '{out_path}'.")
+
+    bp_path = (
+        Path(blueprint_path).resolve()
+        if blueprint_path is not None and str(blueprint_path).strip()
+        else (proj_path / "blueprint.yaml")
+    )
+    if not bp_path.is_file():
+        raise FileNotFoundError(f"Blueprint file does not exist: '{bp_path}'.")
+
+    load_project(proj_path)
+    blueprint = load_blueprint(bp_path)
+    vol_spec = next(
+        (v for v in blueprint.volumes if v.chapter_start <= checkpoint_ch <= v.chapter_end),
+        None,
+    )
+    if vol_spec is None:
+        raise ValueError(
+            f"Blueprint '{bp_path}' has no VolumeSpec covering chapter {checkpoint_ch}."
+        )
+
+    chapters_dir = out_path / "chapters"
+    audit_dir = out_path / "audit"
+    if not chapters_dir.is_dir():
+        raise FileNotFoundError(f"Chapters directory does not exist: '{chapters_dir}'.")
+    audit_dir.mkdir(parents=True, exist_ok=True)
+
+    missing_chs: List[int] = []
+    review_texts: List[str] = []
+    for ch_no in reviewed_chapters:
+        ch_path = resolve_chapter_path(chapters_dir, ch_no)
+        if ch_path is None or not ch_path.is_file():
+            missing_chs.append(ch_no)
+            continue
+        txt = ch_path.read_text(encoding="utf-8").strip()
+        if not txt:
+            raise ValueError(f"Chapter {ch_no:04d} file is empty: '{ch_path}'.")
+        review_texts.append(txt)
+    if missing_chs:
+        raise FileNotFoundError(
+            f"Cannot run arc-check for window {reviewed_chapters}: missing chapter file(s) {missing_chs} in '{chapters_dir}'."
+        )
+
+    if judge is not None:
+        if not isinstance(judge, PairwiseJudge):
+            raise ValueError(f"judge must be a PairwiseJudge instance, got {type(judge).__name__}.")
+        effective_judge = judge
+    else:
+        resolved_writer_model = _resolve_volume_writer_model(
+            chapters_dir,
+            checkpoint_ch,
+            explicit_writer_model=writer_model,
+        )
+        if judge_provider is None:
+            raise LLMConfigurationError(
+                "Either judge (PairwiseJudge) or judge_provider + judge_model must be provided."
+            )
+        resolved_judge_model = str(
+            judge_model or getattr(judge_provider, "model", "") or ""
+        ).strip()
+        if not resolved_judge_model:
+            raise LLMConfigurationError("Missing judge_model for arc-check.")
+        effective_judge = PairwiseJudge(
+            judge_provider,
+            judge_model=resolved_judge_model,
+            writer_model=resolved_writer_model,
+        )
+
+    verdict = effective_judge.arc_review(
+        review_texts,
+        vol_spec.to_dict(),
+        chapter_numbers=reviewed_chapters,
+    )
+    verdict_val = str(verdict.verdict).strip()
+    problems = list(verdict.problems)
+    recorded_at = _now_shanghai_iso()
+    arc_audit_path = audit_dir / f"arc_review_ch{checkpoint_ch:04d}.json"
+    arc_record: Dict[str, Any] = {
+        "chapter": checkpoint_ch,
+        "volume_index": vol_spec.index,
+        "volume_title": vol_spec.title,
+        "reviewed_chapters": reviewed_chapters,
+        "judge_model": effective_judge.judge_model,
+        "writer_model": effective_judge.writer_model,
+        "verdict": verdict_val,
+        "problems": problems,
+        "summary": verdict.summary,
+        "raw_response": verdict.raw_response,
+        "audit_file": str(arc_audit_path),
+        "recorded_at": recorded_at,
+    }
+
+    if verdict_val == "PASS":
+        cleared = clear_arc_review_pending_repair(audit_dir, checkpoint_ch)
+        arc_record["pending_lock_cleared"] = cleared
+    else:
+        reviewed_set = set(reviewed_chapters)
+        targets: List[int] = []
+        for prob in problems:
+            if isinstance(prob, Mapping):
+                for ch_item in (prob.get("chapters") or []):
+                    if (
+                        not isinstance(ch_item, bool)
+                        and isinstance(ch_item, int)
+                        and ch_item in reviewed_set
+                        and ch_item not in targets
+                    ):
+                        targets.append(ch_item)
+        target_chs = sorted(targets) if targets else list(reviewed_chapters)
+        repair_plan_path = audit_dir / f"arc_review_repair_ch{checkpoint_ch:04d}.json"
+        chapters_csv = ",".join(str(c) for c in target_chs)
+        _write_json_atomic(
+            repair_plan_path,
+            {
+                "checkpoint_chapter": checkpoint_ch,
+                "volume_index": vol_spec.index,
+                "volume_title": vol_spec.title,
+                "reviewed_chapters": reviewed_chapters,
+                "target_chapters": target_chs,
+                "problems": problems,
+                "summary": verdict.summary,
+                "audit_file": str(arc_audit_path),
+                "recommended_command": (
+                    f"xiaoshuo-bot repair --project {proj_path} --output {out_path} "
+                    f"--chapters {chapters_csv} --recheck-arc {checkpoint_ch}"
+                ),
+                "recorded_at": recorded_at,
+            },
+        )
+        lock_path = _record_arc_review_pending_repair(
+            audit_dir,
+            arc_record=arc_record,
+            repair_plan_path=repair_plan_path,
+            target_chapters=target_chs,
+        )
+        arc_record["target_chapters"] = target_chs
+        arc_record["repair_plan_file"] = str(repair_plan_path)
+        arc_record["pending_repair_lock_file"] = str(lock_path)
+
+    _write_json_atomic(arc_audit_path, arc_record)
+    return arc_record
+
+
+def _cmd_arc_check(args: argparse.Namespace) -> int:
+    raw_chapter = getattr(args, "chapter", None)
+    raw_chapters = getattr(args, "chapters", None)
+    parsed_chapters: Optional[List[int]] = None
+    if raw_chapters is not None and str(raw_chapters).strip():
+        parsed_chapters = _parse_chapters_arg(str(raw_chapters))
+    if raw_chapter is None and not parsed_chapters:
+        raise ValueError("arc-check requires --chapter <N> or --chapters <range>.")
+
+    out_dir = Path(args.output_dir).resolve()
+    judge_provider, judge_model = _resolve_cli_judge_provider(
+        args,
+        out_dir,
+        ledger_filename="arc_check_usage_ledger.json",
+    )
+    try:
+        record = execute_arc_check(
+            project_dir=args.project,
+            output_dir=out_dir,
+            chapter=raw_chapter,
+            chapters=parsed_chapters,
+            arc_review_interval=int(getattr(args, "interval", 11)),
+            blueprint_path=getattr(args, "blueprint", None),
+            writer_model=getattr(args, "writer_model", None),
+            judge_provider=judge_provider,
+            judge_model=judge_model,
+        )
+    finally:
+        if judge_provider is not None and hasattr(judge_provider, "close"):
+            judge_provider.close()
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"=== 阶段审复检 · 第 {record['chapter']} 章（窗口 {record['reviewed_chapters']}）===\n"
+            f"结论: {record['verdict']} | 裁判: {record['judge_model']} | 写手: {record['writer_model']}\n"
+            f"问题数: {len(record['problems'])} | 总结: {record['summary']}\n"
+            f"审计文件: {record['audit_file']}"
+        )
+        if record["verdict"] == "FAIL":
+            print(f"返修单: {record.get('repair_plan_file', '')}")
+            print(f"待修锁: {record.get('pending_repair_lock_file', '')}")
+    return 0 if record["verdict"] == "PASS" else 2
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    out_dir = Path(args.output_dir).resolve()
+    sync_only = bool(getattr(args, "sync_only", False))
+    calibrate_ledger = bool(getattr(args, "calibrate_ledger", False))
+    cascade_next = bool(getattr(args, "cascade_next", False))
+    max_cascade_depth = int(getattr(args, "max_cascade_depth", DEFAULT_MAX_CASCADE_DEPTH))
+    recheck_volume = bool(getattr(args, "recheck_volume", False))
+    recheck_arc = getattr(args, "recheck_arc", None)
+
+    outline_patches: Optional[Dict[int, Dict[str, Any]]] = None
+    patch_file = getattr(args, "patch_file", None)
+    if patch_file is not None and str(patch_file).strip():
+        outline_patches = load_repair_patch_file(patch_file)
+
+    raw_chapters = getattr(args, "chapters", None)
+    if raw_chapters is not None and str(raw_chapters).strip():
+        target_chapters = _parse_chapters_arg(str(raw_chapters))
+    elif outline_patches:
+        target_chapters = sorted(outline_patches.keys())
+    else:
+        raise ValueError("repair requires --chapters (e.g. '4,5' or '1-33') or --patch-file.")
+
+    raw_core = getattr(args, "core_keywords", None)
+    core_keywords: Optional[List[str]] = None
+    if raw_core is not None:
+        parsed_kw = _split_csv(raw_core)
+        if not parsed_kw:
+            raise ValueError("--core-keywords must contain at least one non-empty keyword.")
+        core_keywords = parsed_kw
+
+    wb_catalog = WorkBuddyModelCatalog.from_env(
+        overrides={
+            WORKBUDDY_SLOT_HY4_FLASH: getattr(args, "workbuddy_hy4_flash", None),
+            WORKBUDDY_SLOT_HY4: getattr(args, "workbuddy_hy4", None),
+            WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH: getattr(args, "workbuddy_deepseek_v4_1_flash", None),
+            WORKBUDDY_SLOT_MIMO_V2_6_PRO: getattr(args, "workbuddy_mimo_v2_6_pro", None),
+        }
+    )
+
+    need_writer = not (sync_only or calibrate_ledger)
+    has_judge_cfg = bool(
+        wb_catalog is not None
+        or getattr(args, "judge_slot", None)
+        or getattr(args, "judge_model", None)
+        or getattr(args, "model", None)
+        or getattr(args, "base_url", None)
+    )
+    need_judge = need_writer or recheck_volume or (recheck_arc is not None) or (
+        calibrate_ledger and has_judge_cfg
+    )
+
+    writer_provider: Optional[LLMProvider] = None
+    writer_model_name: Optional[str] = getattr(args, "writer_model", None)
+    judge_provider: Optional[LLMProvider] = None
+    judge_obj: Optional[PairwiseJudge] = None
+
+    def _build_repair_ledger() -> UsageBudgetLedger:
+        budget_raw = getattr(args, "daily_budget_limit", None)
+        if budget_raw is None:
+            env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
+            budget_limit = float(env_budget) if env_budget else None
+        else:
+            budget_limit = float(budget_raw)
+        chapter_raw = getattr(args, "daily_chapter_limit", None)
+        if chapter_raw is None:
+            env_chap = os.environ.get("XIAOSHUO_DAILY_CHAPTER_LIMIT", "").strip()
+            chapter_limit = int(env_chap) if env_chap else None
+        else:
+            chapter_limit = int(chapter_raw)
+        ledger_path = _resolve_env_or_arg(
+            getattr(args, "ledger_path", None),
+            "XIAOSHUO_LEDGER_PATH",
+        ) or str(out_dir / "audit" / "repair_usage_ledger.json")
+        return UsageBudgetLedger(
+            daily_budget_limit=budget_limit,
+            daily_chapter_limit=chapter_limit,
+            state_path=ledger_path,
+        )
+
+    try:
+        if need_writer:
+            writer_slot = str(getattr(args, "writer_slot", None) or "").strip()
+            if wb_catalog is not None and not writer_model_name:
+                eff_writer_slot = writer_slot or WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH
+                writer_provider, writer_model_name = _build_workbuddy_slot_provider(
+                    args,
+                    eff_writer_slot,
+                    role="writer",
+                    catalog=wb_catalog,
+                    ledger=_build_repair_ledger(),
+                )
+            elif writer_slot:
+                if wb_catalog is None:
+                    raise LLMConfigurationError(
+                        "--writer-slot requires WorkBuddy model catalog configuration."
+                    )
+                writer_provider, writer_model_name = _build_workbuddy_slot_provider(
+                    args,
+                    writer_slot,
+                    role="writer",
+                    catalog=wb_catalog,
+                    ledger=_build_repair_ledger(),
+                )
+            else:
+                orig_model = getattr(args, "model", None)
+                if writer_model_name:
+                    setattr(args, "model", writer_model_name)
+                try:
+                    writer_provider = _build_text_provider(args)
+                finally:
+                    setattr(args, "model", orig_model)
+                writer_model_name = (
+                    writer_model_name
+                    or str(getattr(writer_provider, "model", "") or "").strip()
+                    or None
+                )
+
+        if need_judge:
+            judge_provider, resolved_judge_model = _resolve_cli_judge_provider(
+                args,
+                out_dir,
+                ledger_filename="repair_usage_ledger.json",
+                explicit_model_attr="judge_model" if getattr(args, "judge_model", None) else "model",
+            )
+            resolved_writer_for_judge = writer_model_name
+            if not resolved_writer_for_judge:
+                resolved_writer_for_judge = _resolve_volume_writer_model(
+                    out_dir / "chapters",
+                    max(target_chapters),
+                    explicit_writer_model=None,
+                )
+            if not resolved_judge_model:
+                raise LLMConfigurationError("Missing judge model for repair cross-family verification.")
+            judge_obj = PairwiseJudge(
+                judge_provider,
+                judge_model=resolved_judge_model,
+                writer_model=resolved_writer_for_judge,
+            )
+
+        json_mode = bool(getattr(args, "json", False))
+        cm = contextlib.redirect_stdout(sys.stderr) if json_mode else contextlib.nullcontext()
+        with cm:
+            res = repair_chapters(
+                project_dir=args.project,
+                output_dir=out_dir,
+                chapters=target_chapters,
+                outline_patches=outline_patches,
+                writer_provider=writer_provider,
+                judge=judge_obj,
+                blueprint_path=getattr(args, "blueprint", None),
+                sync_only=sync_only,
+                calibrate_ledger_only=calibrate_ledger,
+                cascade_next=cascade_next,
+                max_cascade_depth=max_cascade_depth,
+                core_selling_point_keywords=core_keywords,
+                recheck_volume=recheck_volume,
+                recheck_arc_chapter=recheck_arc,
+            )
+    except RepairContinuityBlockedError as exc:
+        err_payload = {
+            "status": "CONTINUITY_BLOCKED",
+            "exit_code": REPAIR_EXIT_CONTINUITY_BLOCKED,
+            "chapter": exc.chapter,
+            "next_chapter": exc.next_chapter,
+            "conflict_report_file": exc.conflict_report_file,
+            "repaired_chapters": exc.repaired_chapters,
+            "issues": exc.issues,
+            "message": str(exc),
+        }
+        if bool(getattr(args, "json", False)):
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"[REPAIR BLOCKED] {exc}")
+            print(f"冲突报告: {exc.conflict_report_file}")
+        return REPAIR_EXIT_CONTINUITY_BLOCKED
+    except RepairGateError as exc:
+        err_payload = {
+            "status": "GATE_FAILED",
+            "exit_code": REPAIR_EXIT_GATE_FAILED,
+            "message": str(exc),
+        }
+        if bool(getattr(args, "json", False)):
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"[REPAIR GATE FAILED] {exc}")
+        return REPAIR_EXIT_GATE_FAILED
+    finally:
+        if writer_provider is not None and hasattr(writer_provider, "close"):
+            writer_provider.close()
+        if judge_provider is not None and judge_provider is not writer_provider and hasattr(judge_provider, "close"):
+            judge_provider.close()
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"=== 返修完成（模式: {res['mode']}）===\n"
+            f"返修章号: {res['repaired_chapters']} | 级联重写: {res['cascaded_chapters']}\n"
+            f"重放快照: {res['sync']['replayed_chapters']} | 终态余额: {res['sync']['terminal_balances']}\n"
+            f"重锁卷号: {res['sync']['invalidated_volumes']} | 备份目录: {res['backup']['archive_dir']}"
+        )
+
+    if "arc_recheck" in res and res["arc_recheck"].get("verdict") != "PASS":
+        return REPAIR_EXIT_GATE_FAILED
+    if "volume_rechecks" in res and any(
+        vr.get("verdict") != "PASS" for vr in res["volume_rechecks"]
+    ):
+        return REPAIR_EXIT_GATE_FAILED
+    return REPAIR_EXIT_OK
+
+
 def _add_provider_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--provider",
@@ -2252,6 +2798,108 @@ def build_parser() -> argparse.ArgumentParser:
     p_vc.add_argument("--daily-chapter-limit", type=int, help="Daily chapter count circuit breaker")
     p_vc.add_argument("--ledger-path", help="UsageBudgetLedger JSON path")
     p_vc.set_defaults(func=_cmd_volume_check)
+
+    def _add_workbuddy_and_budget_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--cpa-url", help="CPA base/management URL fallback (env CPA_BASE_URL)")
+        subparser.add_argument(
+            "--workbuddy-hy4-flash",
+            help="Configured CPA upstream ID for WorkBuddy Hy4 flash (env WORKBUDDY_MODEL_HY4_FLASH)",
+        )
+        subparser.add_argument(
+            "--workbuddy-hy4",
+            help="Configured CPA upstream ID for WorkBuddy Hy4 manual-only (env WORKBUDDY_MODEL_HY4)",
+        )
+        subparser.add_argument(
+            "--workbuddy-deepseek-v4-1-flash",
+            help="Configured CPA upstream ID for WorkBuddy DeepSeek-V4.1-Flash (env WORKBUDDY_MODEL_DEEPSEEK_V4_1_FLASH)",
+        )
+        subparser.add_argument(
+            "--workbuddy-mimo-v2-6-pro",
+            help="Configured CPA upstream ID for WorkBuddy Xiaomi MiMo-V2.6-Pro (env WORKBUDDY_MODEL_MIMO_V2_6_PRO)",
+        )
+        subparser.add_argument(
+            "--workbuddy-rate-limit-backoff",
+            help="Comma-separated HTTP 429 backoff retry delays in seconds (env WORKBUDDY_RATE_LIMIT_BACKOFF_SEC)",
+        )
+        subparser.add_argument(
+            "--workbuddy-model-cooldown-sec",
+            type=float,
+            help="Cooldown seconds for a quota-exhausted WorkBuddy model (env WORKBUDDY_MODEL_COOLDOWN_SEC)",
+        )
+        subparser.add_argument("--daily-budget-limit", type=float, help="Daily USD budget circuit breaker")
+        subparser.add_argument("--daily-chapter-limit", type=int, help="Daily chapter count circuit breaker")
+        subparser.add_argument("--ledger-path", help="UsageBudgetLedger JSON path")
+
+    p_arc = sub.add_parser(
+        "arc-check",
+        help="Run cross-family stage arc review on a chapter window and update pending repair locks",
+    )
+    p_arc.add_argument("--project", required=True, help="Path to novel project directory")
+    p_arc.add_argument(
+        "--output",
+        "--output-dir",
+        dest="output_dir",
+        required=True,
+        help="Output directory containing chapters/ and audit/",
+    )
+    p_arc.add_argument("--chapter", type=int, help="Checkpoint chapter number (uses window [N-interval+1..N])")
+    p_arc.add_argument("--chapters", help="Explicit chapter window range, e.g. '1-11' or '12-22'")
+    p_arc.add_argument("--interval", type=int, default=11, help="Arc review window size when --chapter is used (default: 11)")
+    p_arc.add_argument("--blueprint", help="Optional path to blueprint.yaml")
+    p_arc.add_argument("--writer-model", help="Writer model ID for cross-family isolation")
+    p_arc.add_argument("--judge-slot", help="Optional WorkBuddy slot name for cross-family judge")
+    p_arc.add_argument("--json", action="store_true", help="Print arc review audit record as JSON")
+    _add_provider_args(p_arc)
+    _add_workbuddy_and_budget_args(p_arc)
+    p_arc.set_defaults(func=_cmd_arc_check)
+
+    p_rep = sub.add_parser(
+        "repair",
+        help="Closed-loop chapter repair, ledger-only calibration, or sync-only rescan & full-chain snapshot replay",
+    )
+    p_rep.add_argument("--project", required=True, help="Path to novel project directory")
+    p_rep.add_argument(
+        "--output",
+        "--output-dir",
+        dest="output_dir",
+        required=True,
+        help="Output directory containing chapters/, snapshots/, and audit/",
+    )
+    p_rep.add_argument("--chapters", help="Target chapter list/range, e.g. '4,5' or '1-33'")
+    p_rep.add_argument("--patch-file", help="YAML/JSON outline repair patch file")
+    p_rep.add_argument(
+        "--calibrate-ledger",
+        action="store_true",
+        help="Calibrate outline ledger_mutations + reason to match existing prose without rewriting text, then replay snapshots",
+    )
+    p_rep.add_argument(
+        "--sync-only",
+        action="store_true",
+        help="Skip LLM rewrite; rescan single-chapter gates and sync meta.json + full-chain snapshots",
+    )
+    p_rep.add_argument(
+        "--cascade-next",
+        action="store_true",
+        help="Explicitly allow cascading rewrite of chapter N+1 on (N, N+1) continuity conflict (default: block with exit code 3)",
+    )
+    p_rep.add_argument(
+        "--max-cascade-depth",
+        type=int,
+        default=DEFAULT_MAX_CASCADE_DEPTH,
+        help=f"Maximum cascade rewrite depth when --cascade-next is set (default: {DEFAULT_MAX_CASCADE_DEPTH}, hard cap: {HARD_MAX_CASCADE_DEPTH})",
+    )
+    p_rep.add_argument("--recheck-volume", action="store_true", help="Run full volume-check on affected volume(s) after repair")
+    p_rep.add_argument("--recheck-arc", type=int, help="Run arc-check on the given checkpoint chapter after repair")
+    p_rep.add_argument("--blueprint", help="Optional path to blueprint.yaml")
+    p_rep.add_argument("--writer-slot", help="WorkBuddy slot name for writer (default: deepseek_v4_1_flash)")
+    p_rep.add_argument("--writer-model", help="Explicit writer model ID")
+    p_rep.add_argument("--judge-slot", help="WorkBuddy slot name for cross-family judge (default: strong_planner_model)")
+    p_rep.add_argument("--judge-model", help="Explicit cross-family judge model ID")
+    p_rep.add_argument("--core-keywords", help="Optional comma-separated core selling point keywords")
+    p_rep.add_argument("--json", action="store_true", help="Print full repair result JSON")
+    _add_provider_args(p_rep)
+    _add_workbuddy_and_budget_args(p_rep)
+    p_rep.set_defaults(func=_cmd_repair)
 
     return parser
 
