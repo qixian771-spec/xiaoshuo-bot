@@ -18,7 +18,12 @@ from .models import (
     Violation,
     WorldStateSnapshot,
 )
-from .sanitizers import scan_modern_identifiers, scan_redlines, scan_symbol_evasion
+from .sanitizers import (
+    scan_modern_identifiers,
+    scan_redlines,
+    scan_symbol_evasion,
+    scan_text_hygiene,
+)
 
 
 # 1. Summary / elevation clichés (总结腔 / 升华词)
@@ -488,11 +493,16 @@ class AITicChecker:
         short_paragraph_mode: Optional[bool] = None,
         check_modern_identifiers: bool = True,
         rhythm_burstiness_check: Optional[bool] = None,
+        check_text_hygiene: Optional[bool] = None,
     ) -> None:
         self._validate_modes(pov_mode=pov_mode, panel_policy=panel_policy, contract_track=contract_track)
         if rhythm_burstiness_check is not None and not isinstance(rhythm_burstiness_check, bool):
             raise ProjectValidationError(
                 f"rhythm_burstiness_check must be a bool or None, got {rhythm_burstiness_check!r}"
+            )
+        if check_text_hygiene is not None and not isinstance(check_text_hygiene, bool):
+            raise ProjectValidationError(
+                f"check_text_hygiene must be a bool or None, got {check_text_hygiene!r}"
             )
         self.extra_banned_phrases = extra_banned_phrases or []
         self.pov_mode = pov_mode
@@ -501,6 +511,7 @@ class AITicChecker:
         self.short_paragraph_mode = short_paragraph_mode
         self.check_modern_identifiers = check_modern_identifiers
         self.rhythm_burstiness_check = rhythm_burstiness_check
+        self.check_text_hygiene = check_text_hygiene
 
     @staticmethod
     def _validate_modes(*, pov_mode: str, panel_policy: str, contract_track: str) -> None:
@@ -529,6 +540,7 @@ class AITicChecker:
         short_paragraph_mode: Optional[bool] = None,
         check_modern_identifiers: Optional[bool] = None,
         rhythm_burstiness_check: Optional[bool] = None,
+        check_text_hygiene: Optional[bool] = None,
     ) -> ScanReport:
         eff_pov = pov_mode if pov_mode is not None else (project_meta.pov_mode if project_meta else self.pov_mode)
         eff_panel = (
@@ -553,6 +565,16 @@ class AITicChecker:
         eff_check_modern = (
             check_modern_identifiers if check_modern_identifiers is not None else self.check_modern_identifiers
         )
+        if check_text_hygiene is not None:
+            if not isinstance(check_text_hygiene, bool):
+                raise ProjectValidationError(
+                    f"check_text_hygiene must be a bool or None, got {check_text_hygiene!r}"
+                )
+            eff_check_hygiene = check_text_hygiene
+        elif self.check_text_hygiene is not None:
+            eff_check_hygiene = self.check_text_hygiene
+        else:
+            eff_check_hygiene = eff_track != "legacy"
         eff_rhythm_burstiness = resolve_rhythm_burstiness_check(
             scan_override=rhythm_burstiness_check,
             instance_default=self.rhythm_burstiness_check,
@@ -778,6 +800,10 @@ class AITicChecker:
         # 11. SAFE_001~SAFE_004: Compliance, symbol evasion, redlines, and AI clichés
         self._scan_safety_gates(text, masked, eff_check_modern, violations)
 
+        # 11b. HYG_*: Text hygiene & punctuation rules (default ON when contract_track != "legacy")
+        if eff_check_hygiene:
+            self._scan_text_hygiene(text, eff_panel, violations)
+
         # 12. OOC_SAINT: Anti-RLHF Saint-mother drift
         self._scan_saint_ooc(text, violations)
 
@@ -909,6 +935,7 @@ class AITicChecker:
         contract_track: Optional[str] = None,
         short_paragraph_mode: Optional[bool] = None,
         rhythm_burstiness_check: Optional[bool] = None,
+        check_text_hygiene: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Run scan and return structured paragraph/rhythm diagnostics dictionary for T07 surgical polisher."""
         report = self.scan(
@@ -923,6 +950,7 @@ class AITicChecker:
             contract_track=contract_track,
             short_paragraph_mode=short_paragraph_mode,
             rhythm_burstiness_check=rhythm_burstiness_check,
+            check_text_hygiene=check_text_hygiene,
         )
         return dict(getattr(report, "diagnostics", {}))
 
@@ -1086,6 +1114,25 @@ class AITicChecker:
                         fix_hint=hint,
                     )
                 )
+
+    def _scan_text_hygiene(
+        self,
+        text: str,
+        panel_policy: str,
+        out: List[Violation],
+    ) -> None:
+        for hit in scan_text_hygiene(text, panel_policy=panel_policy, allow_corner_quotes=False):
+            out.append(
+                Violation(
+                    rule_id=hit.rule_id,
+                    category="TEXT_HYGIENE_VIOLATION",
+                    severity="CRITICAL",
+                    matched_text=hit.matched_text,
+                    line_number=_line_number_at(text, hit.start),
+                    context_snippet=_snippet_around(text, hit.start, hit.end),
+                    fix_hint=hit.suggestion,
+                )
+            )
 
     def _scan_saint_ooc(self, text: str, out: List[Violation]) -> None:
         for pattern, hint in OOC_SAINT_PATTERNS:

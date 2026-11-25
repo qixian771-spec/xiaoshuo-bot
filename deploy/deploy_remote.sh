@@ -382,6 +382,7 @@ cloud_tests=(
   tests/test_u4_volume_planner_lock.py
   tests/test_u5_engine_volume_gate.py
   tests/test_u6_m2_e2e_volume_lifecycle.py
+  tests/test_r1_hygiene_and_compliance.py
 )
 
 for tf in "${cloud_tests[@]}"; do
