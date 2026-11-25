@@ -437,7 +437,7 @@ class TestU6M2FullStackVolumeLifecycle(unittest.TestCase):
     def test_full_m2_lifecycle_lock_block_repair_cli_unlock_and_vol2_advance(self) -> None:
         catalog = WorkBuddyModelCatalog.from_mapping(CATALOG_MODELS)
         calls: List[Dict[str, Any]] = []
-        state = {"repaired_marker": "【已补强卷末新地图钩子】"}
+        state = {"repaired_marker": "临江老街青瓦铺的新地图钩子已补强落地，青砖门楣在灯火下格外醒目。"}
 
         def _handler(payload: Dict[str, Any]) -> Tuple[int, Any, bool]:
             model = str(payload.get("model") or "")
@@ -536,23 +536,78 @@ class TestU6M2FullStackVolumeLifecycle(unittest.TestCase):
                 for c in calls
                 if c["model"] == CATALOG_MODELS[WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH]
             )
+            def _build_u6_compliant_chapter(
+                seq: int,
+                time_lead: str,
+                cash_sentence: str,
+                keywords: Tuple[str, ...],
+                closing: str,
+            ) -> str:
+                kw_str = "、".join(keywords)
+                places = ("南门夜市东口灯架旁", "旧古玩仓西墙石阶下", "临江老街青瓦铺门廊前", "文化馆公证台侧廊下")
+                place = places[(seq - 1) % len(places)]
+                paras: List[str] = [
+                    time_lead,
+                    cash_sentence,
+                    f"在{place}，许青川核对{kw_str}几条核心物证，语气笃定：“账单与实物摆在桌面，每一笔都能对得上号。”",
+                    f"宋海潮沿着{place}外侧通道核查登记薄，将涉案人的口供破绽逐条划出红线。",
+                ]
+                for idx in range(1, 30):
+                    code = seq * 1000 + idx * 17
+                    if idx % 4 == 1:
+                        paras.append(
+                            f"追查到第{idx}条线索时，许青川借着亮光检视编号{code}的旧物封口，"
+                            f"从折痕与墨迹深浅辨出真伪，点明这桩骗局并非临时起意，背后早有熟手接应转移赃物。"
+                        )
+                    elif idx % 4 == 2:
+                        paras.append(
+                            f"“编号{code}的货单和我无关，你们别血口喷人。”闹事者额角渗汗，眼神游移不定。"
+                        )
+                    elif idx % 4 == 3:
+                        paras.append(
+                            f"围观人群里手机镜头齐刷刷对准桌面，宋海潮当场核验编号{code}的出库凭条与{kw_str}物证，"
+                            f"把证人笔录与现场扣押清单一一印证，堵死了全部狡辩退路。"
+                        )
+                    else:
+                        paras.append(
+                            f"沿{place}后侧青砖缝再查半步，办案人员起出第{code}号证物袋，"
+                            f"袋内残片正好与蓝皮旧卦簿记录的旧案年份严丝合缝，引得街坊连声叫好。"
+                        )
+                paras.append(closing)
+                return "\n\n".join(paras)
+
             chapter_proses = {
-                1: (
-                    "秋夜南门夜市灯火通明，许青川稳坐褪色青布后以相面三步点破在逃抢劫通缉犯，"
-                    "夜班跑腿小哥慌忙拍下二十年前的矿运铜牌求救，宋海潮闻讯赶到封锁巷口。"
+                1: _build_u6_compliant_chapter(
+                    1,
+                    "秋夜南门夜市灯火通明，许青川稳坐褪色青布后以相面三步点破在逃抢劫通缉犯，夜班跑腿小哥慌忙拍下二十年前的矿运铜牌求救，宋海潮闻讯赶到封锁巷口。",
+                    "开摊不到一小时，三名问卦街坊依次扫码付清卦金，微信收款播报稳稳入账一百五十元。",
+                    ("矿运铜牌", "相面", "算卦", "通缉"),
+                    "巷口警灯渐远，一辆无牌黑车的远光灯恰好打在褪色青布边沿，映出矿运铜牌背面的刻号。",
                 ),
-                2: (
-                    "次夜旧古玩仓雨雾沉沉，许青川与宋海潮联手砸开西墙夹层起获伪造账册与亡师旧照，"
-                    "摊霸钱万顺当场人赃并获被刑拘，蓝皮旧卦簿在桌角悄然显出第二页拆字篇字迹。"
+                2: _build_u6_compliant_chapter(
+                    2,
+                    "次夜旧古玩仓雨雾沉沉，许青川与宋海潮联手砸开西墙夹层起获伪造账册与亡师旧照，摊霸钱万顺当场人赃并获被依法带走，蓝皮旧卦簿在桌角悄然显出第二页拆字篇字迹。",
+                    "案卷归档当晚，督察协作奖励三千元正式转账到账，许青川收好银行回执付清了临江老街青瓦铺首期租金。",
+                    ("拆字篇", "旧卦簿", "算卦", "通缉"),
+                    "雨雾散去时，蓝皮旧卦簿第二页的拆字偏旁墨痕愈发清晰，老街租约已经盖章生效。",
                 ),
-                3: (
-                    "临江老街青瓦算卦铺首日挂牌开张，伪国学大师齐景明带托儿登门写下善字挑衅，"
-                    "许青川蘸墨拆偏旁直戳空壳养老账，何小满举起手机白板镜头当众录下袖口磁控暗扣。"
+                3: _build_u6_compliant_chapter(
+                    3,
+                    "秋日午后，临江老街青瓦算卦铺首日挂牌开张，伪国学大师齐景明带托儿登门写下善字挑衅，许青川蘸墨拆偏旁直戳空壳养老账，何小满举起手机白板镜头当众录下袖口磁控暗扣。",
+                    "开铺首日客流盈门，十位街坊当场扫码付清五百元卦金，账本流水清清楚楚入账。",
+                    ("拆字", "磁控暗扣", "相面", "算卦"),
+                    "公证台约战书拍在桌上，明天下午三点的文化馆对决已传遍全城直播间。",
                 ),
             }
             prose = chapter_proses.get(
                 writer_seq,
-                f"第{writer_seq}幕江城算卦断案现场，许青川以相面拆字配合宋海潮与何小满锁死在逃通缉犯物证。",
+                _build_u6_compliant_chapter(
+                    writer_seq,
+                    f"次日午后，江城文化馆公证台人声鼎沸，许青川以相面拆字配合宋海潮与何小满锁死在逃通缉犯物证。",
+                    "现场协作奖励两千元顺利汇入账户，白板流水与公证单据当场公开。",
+                    ("相面", "拆字", "算卦", "通缉"),
+                    "船员登记卡背面印着北郊冷库地址，新的追查线索已经浮出水面。",
+                ),
             )
             return 200, (_sse_reply(model, prose) if is_stream else _json_reply(model, prose)), is_stream
 
@@ -654,10 +709,26 @@ class TestU6M2FullStackVolumeLifecycle(unittest.TestCase):
                 self.assertEqual(len(calls), calls_before_block)
 
                 # Step 3: Repair Vol 1 Ch 2 on disk and re-run CLI `volume-check` -> PASS (exit 0) & UNLOCK!
+                import hashlib
+
                 ch2_path = out_dir / "chapters" / "chapter_0002.txt"
-                ch2_path.write_text(
-                    ch2_path.read_text(encoding="utf-8") + f"\n\n{state['repaired_marker']}",
-                    encoding="utf-8",
+                repaired_ch2_text = (
+                    ch2_path.read_text(encoding="utf-8") + f"\n\n{state['repaired_marker']}"
+                )
+                ch2_path.write_text(repaired_ch2_text, encoding="utf-8")
+                repaired_ch2_sha = hashlib.sha256(repaired_ch2_text.encode("utf-8")).hexdigest()
+                ch2_meta_path = out_dir / "chapters" / "chapter_0002.meta.json"
+                ch2_meta = json.loads(ch2_meta_path.read_text(encoding="utf-8"))
+                ch2_meta["body"] = repaired_ch2_text
+                ch2_meta["sha256"] = repaired_ch2_sha
+                ch2_meta_path.write_text(
+                    json.dumps(ch2_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                ch2_snap_path = out_dir / "snapshots" / "chapter_0002_after.json"
+                ch2_snap = json.loads(ch2_snap_path.read_text(encoding="utf-8"))
+                ch2_snap["chapter_hashes"]["2"] = repaired_ch2_sha
+                ch2_snap_path.write_text(
+                    json.dumps(ch2_snap, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
                 cli_stdout = io.StringIO()
                 with redirect_stdout(cli_stdout):

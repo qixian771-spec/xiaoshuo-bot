@@ -1492,6 +1492,9 @@ def execute_volume_check(
     judge_provider: Optional[LLMProvider] = None,
     judge_model: Optional[str] = None,
     core_selling_point_keywords: Optional[Sequence[str]] = None,
+    fail_fast: bool = False,
+    enable_detailed_ledger_audit: Optional[bool] = None,
+    enable_detailed_continuity_audit: Optional[bool] = None,
 ) -> VolumeHealthReport:
     """Strictly validate volume artifacts and execute the 6-point end-of-volume health check."""
     if isinstance(volume, bool) or not isinstance(volume, int) or volume < 1:
@@ -1606,6 +1609,13 @@ def execute_volume_check(
             writer_model=resolved_writer_model,
         )
 
+    checker = AITicChecker(
+        pov_mode=project.meta.pov_mode,
+        panel_policy=project.meta.panel_policy,
+        contract_track=project.meta.contract_track,
+        check_text_hygiene=(project.meta.contract_track != "legacy"),
+    )
+
     return run_volume_health_check(
         volume_spec=vol_spec,
         chapters=vol_chapters,
@@ -1617,6 +1627,12 @@ def execute_volume_check(
         prev_volume_spec=prev_vol,
         core_selling_point_keywords=core_selling_point_keywords,
         prior_volume_chapters=prior_chapters or None,
+        checker=checker,
+        chapters_dir=chapters_dir,
+        snapshots_dir=snapshots_dir,
+        enable_detailed_ledger_audit=enable_detailed_ledger_audit,
+        enable_detailed_continuity_audit=enable_detailed_continuity_audit,
+        fail_fast=fail_fast,
     )
 
 
@@ -1636,6 +1652,67 @@ def _format_volume_health_table(report: VolumeHealthReport) -> str:
         lines.append(
             f"{item.id:<28} | {item.status:<4} | {chs_str:<14} | {hint_str}"
         )
+
+    # Render full-volume per-chapter gate rescan, ledger audit, and continuity audit rows
+    ch_gate_status = "PASS" if report.chapter_gate_passed else "FAIL"
+    ch_fail_chs = sorted(
+        {
+            int(entry["chapter"])
+            for entry in report.chapter_gate_audit
+            if not entry.get("passed", True)
+        }
+    )
+    ch_fail_chs_str = ",".join(str(c) for c in ch_fail_chs) if ch_fail_chs else "-"
+    ch_gate_actions = [
+        a for a in report.repair_actions if str(a.get("check_id", "")).startswith("CH_")
+    ]
+    ch_gate_hint = (
+        "；".join(str(a.get("check_id")) for a in ch_gate_actions)
+        if ch_gate_actions
+        else "全卷单章门禁复扫（AITic / 合规 / 标点卫生 / 哈希）通过"
+    )
+    lines.append(
+        f"{'CH_GATE_FULL_SCAN':<28} | {ch_gate_status:<4} | {ch_fail_chs_str:<14} | {ch_gate_hint}"
+    )
+
+    ledger_det_ok = bool(report.ledger_audit.get("deterministic_passed", True))
+    ledger_sem_ok = all(
+        r.get("verdict") == "PASS" for r in (report.ledger_audit.get("semantic_reviews") or [])
+    )
+    ledger_status = "PASS" if (ledger_det_ok and ledger_sem_ok) else "FAIL"
+    ledger_chs = sorted(
+        {int(f["chapter"]) for f in (report.ledger_audit.get("critical_flags") or [])}
+        | {
+            int(i["chapter"])
+            for r in (report.ledger_audit.get("semantic_reviews") or [])
+            for i in (r.get("issues") or [])
+        }
+    )
+    ledger_chs_str = ",".join(str(c) for c in ledger_chs) if ledger_chs else "-"
+    ledger_hint = (
+        f"账实对账失败（critical={report.ledger_audit.get('critical_count', 0)}，已并入 VH_06）"
+        if ledger_status == "FAIL"
+        else f"账实清单核验通过（含变动 {report.ledger_audit.get('chapters_with_mutations', 0)} 章）"
+    )
+    lines.append(
+        f"{'LEDGER_AUDIT':<28} | {ledger_status:<4} | {ledger_chs_str:<14} | {ledger_hint}"
+    )
+
+    cont_status = "PASS" if report.continuity_passed else "FAIL"
+    cont_actions = [
+        a for a in report.repair_actions if str(a.get("check_id", "")) == "CONT_ADJACENT_GAP"
+    ]
+    cont_chs = sorted({int(c) for a in cont_actions for c in (a.get("chapters") or [])})
+    cont_chs_str = ",".join(str(c) for c in cont_chs) if cont_chs else "-"
+    cont_hint = (
+        str(cont_actions[0].get("repair_hint") or "相邻章衔接存在阻断性断层")
+        if cont_actions
+        else f"相邻章衔接复核通过（共 {report.continuity_audit.get('pair_count', 0)} 对）"
+    )
+    lines.append(
+        f"{'CONT_ADJACENT_GAP':<28} | {cont_status:<4} | {cont_chs_str:<14} | {cont_hint}"
+    )
+
     lines.extend(
         [
             "-" * 96,
@@ -1750,6 +1827,7 @@ def _cmd_volume_check(args: argparse.Namespace) -> int:
             judge_provider=judge_provider,
             judge_model=judge_model,
             core_selling_point_keywords=core_keywords,
+            fail_fast=bool(getattr(args, "fail_fast", False)),
         )
     finally:
         if judge_provider is not None and hasattr(judge_provider, "close"):
@@ -2138,6 +2216,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated core selling point keywords for VH_04 drift check",
     )
     p_vc.add_argument("--json", action="store_true", help="Print full VolumeHealthReport as JSON")
+    p_vc.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Short-circuit to FAIL+LOCK (0 LLM tokens) if deterministic gates already fail; never skips checks to pass",
+    )
     _add_provider_args(p_vc)
     p_vc.add_argument("--cpa-url", help="CPA base/management URL fallback (env CPA_BASE_URL)")
     p_vc.add_argument(
