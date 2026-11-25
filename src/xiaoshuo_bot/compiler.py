@@ -316,9 +316,36 @@ class PromptCompiler:
         memory_pyramid: Optional[MemoryPyramid] = None,
         *,
         recent_chapter_texts: Sequence[str],
+        prev_chapter_ending_constraint: Optional[str] = None,
+        next_chapter_opening_constraint: Optional[str] = None,
+        repair_directives: Optional[Sequence[str]] = None,
     ) -> Tuple[str, str]:
         """Return (system_prompt, user_prompt) dynamically adapted to project POV, panel policy, 5D state & memory."""
         validated_recent_texts = _validate_recent_chapter_texts(scene, recent_chapter_texts)
+        if prev_chapter_ending_constraint is not None and not isinstance(prev_chapter_ending_constraint, str):
+            raise ValueError(
+                f"prev_chapter_ending_constraint must be str or None, got {type(prev_chapter_ending_constraint).__name__}"
+            )
+        if next_chapter_opening_constraint is not None and not isinstance(next_chapter_opening_constraint, str):
+            raise ValueError(
+                f"next_chapter_opening_constraint must be str or None, got {type(next_chapter_opening_constraint).__name__}"
+            )
+        clean_repair_directives: List[str] = []
+        if repair_directives is not None:
+            if isinstance(repair_directives, (str, bytes, bytearray)) or not isinstance(repair_directives, Sequence):
+                raise ValueError(
+                    f"repair_directives must be a Sequence[str] or None, got {type(repair_directives).__name__}"
+                )
+            for idx, item in enumerate(repair_directives):
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"repair_directives[{idx}] must be str, got {type(item).__name__}"
+                    )
+                stripped = item.strip()
+                if stripped:
+                    clean_repair_directives.append(stripped)
+        clean_prev_constraint = (prev_chapter_ending_constraint or "").strip()
+        clean_next_constraint = (next_chapter_opening_constraint or "").strip()
         meta = self.project.meta
         pov_mode = meta.pov_mode
         panel_policy = meta.panel_policy
@@ -389,6 +416,27 @@ class PromptCompiler:
                 f"\n- **前章结尾衔接锚点（仅作时空连续性参考，严禁重复照抄）**：\n"
                 f"  > {state.previous_chapter_tail}\n"
             )
+        repair_boundary_parts: List[str] = []
+        if clean_prev_constraint:
+            repair_boundary_parts.append(
+                "- **【硬性前章末尾衔接约束 — 开篇必须无缝承接，严禁时间地点断层或吞钩】**：\n"
+                f"{clean_prev_constraint}"
+            )
+        if clean_next_constraint:
+            repair_boundary_parts.append(
+                "- **【硬性后章开头衔接约束 — 结尾必须自然导向既定后章开篇，严禁道具/状态/钩子吃书】**：\n"
+                f"{clean_next_constraint}"
+            )
+        if clean_repair_directives:
+            directives_lines = "\n".join(
+                f"  {idx}. {d}" for idx, d in enumerate(clean_repair_directives, start=1)
+            )
+            repair_boundary_parts.append(
+                "- **【本次返修强制指令 — 必须逐条落实】**：\n"
+                f"{directives_lines}"
+            )
+        if repair_boundary_parts:
+            continuity_block = f"{continuity_block}\n" + "\n".join(repair_boundary_parts) + "\n"
 
         if pov_mode == "first_person":
             pov_scene_line = (
@@ -542,6 +590,12 @@ class PromptCompiler:
             tomato_task_flow = (
                 "- 爽点与互动埋设：严格落实本章 [Scene_Context] 中的节拍（beat_type）、1～2 处段评互动槽点及章末断章钩子，并保证手机竖屏短段呼吸感。\n"
             )
+        repair_task_flow = ""
+        if clean_prev_constraint or clean_next_constraint or clean_repair_directives:
+            repair_task_flow = (
+                "- 返修双向衔接硬约束：必须无缝承接 [Scene_Context] 中的前章末尾硬约束，结尾严格对齐后章开头硬约束（若已提供），"
+                "并逐条落实全部返修强制指令，严禁吞钩、时空跳变或相邻章道具吃书。\n"
+            )
 
         user_prompt = (
             "## 2. 资产与五维世界状态 (Asset & 5D World State) - 由系统动态注入\n"
@@ -566,7 +620,8 @@ class PromptCompiler:
             "- 场景推进：必须基于当前的 [Scene_Context] 进行物理动作与对话推进，严格遵守 [Current_Asset_State] 中物件的物理位置与损耗状态，以及 [World_State_5D] 中的余额、伤势与倒计时约束。\n"
             "- 逻辑一致性：对话与微动作必须符合 [Character_Identity_Anchor] 的性格档案与最新关系，严禁角色 OOC 或使用已作废称谓。\n"
             "- 事件回收：若 [Foreshadow_Plan] 或 [World_State_5D] 中存在到期必收伏笔/期待感承诺或本章埋设事项，必须在本章通过具体器物与动作完成物理落实。\n"
-            f"{tomato_task_flow}\n"
+            f"{tomato_task_flow}"
+            f"{repair_task_flow}\n"
             "## 5. 任务上下文 (Task Input)\n"
             "### [Scene_Context]\n"
             f"{scene_outline}\n\n"
@@ -586,6 +641,9 @@ class PromptCompiler:
         memory_pyramid: Optional[MemoryPyramid] = None,
         *,
         recent_chapter_texts: Sequence[str],
+        prev_chapter_ending_constraint: Optional[str] = None,
+        next_chapter_opening_constraint: Optional[str] = None,
+        repair_directives: Optional[Sequence[str]] = None,
     ) -> Tuple[str, str]:
         """Compile a deterministic surgical rewrite prompt when AI-TIC-CHECK detects a production incident."""
         base_sys, base_user = self.compile_scene_prompt(
@@ -593,6 +651,9 @@ class PromptCompiler:
             state,
             memory_pyramid=memory_pyramid,
             recent_chapter_texts=recent_chapter_texts,
+            prev_chapter_ending_constraint=prev_chapter_ending_constraint,
+            next_chapter_opening_constraint=next_chapter_opening_constraint,
+            repair_directives=repair_directives,
         )
 
         violation_lines: List[str] = []
