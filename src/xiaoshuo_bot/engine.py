@@ -55,6 +55,10 @@ from .models import (
     format_chapter_filename,
     resolve_chapter_path,
 )
+from .outline_gate import (
+    OutlineRepetitionGateError,
+    assert_volume_outline_passed,
+)
 from .quality_rules import RuleHit, _validate_keywords, run_l1_checks
 from .reporter import generate_html_dashboard, generate_markdown_report
 from .state import (
@@ -1438,6 +1442,29 @@ class NovelGenerationEngine:
         snapshots_dir = self.output_dir / "snapshots"
         for d in (chapters_dir, audit_dir, snapshots_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+        # Always-on pre-writing volume outline anti-repetition gate (0 writer tokens; no disable switch).
+        # Any volume whose outline fails deterministic checks or carries a matching BLOCKED lock
+        # cannot enter prose generation.
+        checked_outline_volumes: set[int] = set()
+        for sc in scenes:
+            vol_idx = int(sc.volume)
+            if self.blueprint is not None:
+                matched_vol = next(
+                    (v for v in self.blueprint.volumes if v.chapter_start <= sc.chapter <= v.chapter_end),
+                    None,
+                )
+                if matched_vol is not None:
+                    vol_idx = matched_vol.index
+            if vol_idx in checked_outline_volumes:
+                continue
+            checked_outline_volumes.add(vol_idx)
+            assert_volume_outline_passed(
+                self.project,
+                volume=vol_idx,
+                blueprint=self.blueprint,
+                audit_dir=audit_dir,
+            )
 
         run_stamp = _now_shanghai_stamp()
         is_partial_run = target_chapters is not None

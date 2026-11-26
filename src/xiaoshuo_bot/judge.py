@@ -38,6 +38,7 @@ from .llm.workbuddy_policy import (
     _ALNUM_ONLY_RE,
     _match_model_id_in_whitelist,
     _strip_site_prefix,
+    find_forbidden_model_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,11 @@ VALID_CONTINUITY_DIMENSIONS = frozenset(
 )
 VALID_CONTINUITY_SEVERITIES = frozenset({"P0", "P1", "P2"})
 BLOCKING_CONTINUITY_SEVERITIES = frozenset({"P0", "P1"})
+VALID_OUTLINE_ARC_PROBLEM_TYPES = frozenset(
+    {"同质化", "原地踏步", "爽感疲劳", "工具人", "跑偏", "跨卷复刻"}
+)
+VALID_OUTLINE_ARC_SEVERITIES = frozenset({"P0", "P1", "P2"})
+BLOCKING_OUTLINE_ARC_SEVERITIES = frozenset({"P0", "P1"})
 
 _TIER_SUFFIX_RE = re.compile(r"(?:[-_./]?(?:free|latest))$", re.IGNORECASE)
 
@@ -161,6 +167,19 @@ class ContinuityJudgeResult:
 
     verdict: str  # "PASS" | "FAIL" (FAIL iff at least one P0 or P1 issue exists)
     issues: List[Dict[str, Any]]
+    summary: str
+    raw_response: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OutlineArcJudgeResult:
+    """Cross-family pre-writing volume outline arc precheck verdict from ``PairwiseJudge.outline_arc_review``."""
+
+    verdict: str  # "PASS" | "FAIL" (FAIL iff at least one P0 or P1 finding exists)
+    findings: List[Dict[str, Any]]
     summary: str
     raw_response: str = ""
 
@@ -533,6 +552,116 @@ def _validate_continuity_payload(
     return verdict, validated_issues, summary
 
 
+def _validate_outline_arc_payload(
+    parsed: Mapping[str, Any],
+    *,
+    valid_chapters: set[int],
+    context: str,
+) -> Tuple[str, List[Dict[str, Any]], str]:
+    verdict = _require_non_empty_str(parsed, "verdict", context=context)
+    if verdict not in VALID_ARC_VERDICTS:
+        raise JudgeResponseError(
+            f"{context}: verdict 必须为 {sorted(VALID_ARC_VERDICTS)} 之一，实际得到 {verdict!r}。"
+        )
+    summary = _require_non_empty_str(parsed, "summary", context=context)
+
+    if "findings" not in parsed:
+        raise JudgeResponseError(f"{context}: 缺少必填字段 'findings'。")
+    raw_findings = parsed["findings"]
+    if not isinstance(raw_findings, list):
+        raise JudgeResponseError(
+            f"{context}: 'findings' 必须为列表，实际得到 {type(raw_findings).__name__}。"
+        )
+
+    validated_findings: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_findings):
+        item_ctx = f"{context} findings[{idx}]"
+        if not isinstance(item, MappingABC):
+            raise JudgeResponseError(
+                f"{item_ctx}: 每条大纲预审问题必须为 JSON 对象，实际得到 {type(item).__name__}。"
+            )
+        prob_type = _require_non_empty_str(item, "type", context=item_ctx)
+        if prob_type not in VALID_OUTLINE_ARC_PROBLEM_TYPES:
+            raise JudgeResponseError(
+                f"{item_ctx}: type 必须为 {sorted(VALID_OUTLINE_ARC_PROBLEM_TYPES)} 之一，实际得到 {prob_type!r}。"
+            )
+        severity = _require_non_empty_str(item, "severity", context=item_ctx)
+        if severity not in VALID_OUTLINE_ARC_SEVERITIES:
+            raise JudgeResponseError(
+                f"{item_ctx}: severity 必须为 {sorted(VALID_OUTLINE_ARC_SEVERITIES)} 之一，实际得到 {severity!r}。"
+            )
+        if "chapters" not in item:
+            raise JudgeResponseError(f"{item_ctx}: 缺少必填字段 'chapters'。")
+        raw_chs = item["chapters"]
+        if not isinstance(raw_chs, list) or len(raw_chs) == 0:
+            raise JudgeResponseError(
+                f"{item_ctx}: 'chapters' 必须为非空正整数列表，实际得到 {raw_chs!r}。"
+            )
+        norm_chs: List[int] = []
+        for c_idx, ch in enumerate(raw_chs):
+            if isinstance(ch, bool) or not isinstance(ch, int) or ch < 1:
+                raise JudgeResponseError(
+                    f"{item_ctx}.chapters[{c_idx}] 必须为正整数，实际得到 {ch!r}。"
+                )
+            if ch not in valid_chapters:
+                raise JudgeResponseError(
+                    f"{item_ctx}.chapters[{c_idx}]={ch} 不在待审真实章号集合 {sorted(valid_chapters)} 内。"
+                )
+            if ch not in norm_chs:
+                norm_chs.append(ch)
+        evidence = _require_non_empty_str(item, "evidence", context=item_ctx)
+        if severity in BLOCKING_OUTLINE_ARC_SEVERITIES:
+            repair_hint = _require_non_empty_str(item, "repair_hint", context=item_ctx)
+        else:
+            raw_hint = item.get("repair_hint", "")
+            if not isinstance(raw_hint, str):
+                raise JudgeResponseError(
+                    f"{item_ctx}: 字段 'repair_hint' 必须为字符串，实际得到 {raw_hint!r}。"
+                )
+            repair_hint = raw_hint.strip()
+
+        validated_findings.append(
+            {
+                "type": prob_type,
+                "severity": severity,
+                "chapters": sorted(norm_chs),
+                "evidence": evidence,
+                "repair_hint": repair_hint,
+            }
+        )
+
+    has_blocking = any(
+        f["severity"] in BLOCKING_OUTLINE_ARC_SEVERITIES for f in validated_findings
+    )
+    if has_blocking and verdict != "FAIL":
+        raise JudgeResponseError(
+            f"{context}: 存在 P0/P1 阻断级大纲重复/结构病灶，但顶层 verdict={verdict!r}（必须为 'FAIL'）。"
+        )
+    if not has_blocking and verdict != "PASS":
+        raise JudgeResponseError(
+            f"{context}: 不存在 P0/P1 阻断级问题，但顶层 verdict={verdict!r}（仅 P0/P1 可判 'FAIL'，其余必须为 'PASS'）。"
+        )
+
+    return verdict, validated_findings, summary
+
+
+_FORBIDDEN_JUDGE_HY4STD_RE = re.compile(
+    r"(?:^|[/:_\-])hy4[-_.]?std(?:$|[/:_\-(])",
+    re.IGNORECASE,
+)
+
+
+def _check_forbidden_judge_model(judge_model: str) -> None:
+    cleaned = str(judge_model or "").strip()
+    if cleaned and _FORBIDDEN_JUDGE_HY4STD_RE.search(cleaned):
+        raise LLMConfigurationError(
+            f"judge_model 不允许使用禁用模型：禁止使用 wb/hy4std（收到 {cleaned!r}）。"
+        )
+    forbidden = find_forbidden_model_reason(cleaned)
+    if forbidden:
+        raise LLMConfigurationError(f"judge_model 不允许使用禁用模型：{forbidden}。")
+
+
 class PairwiseJudge:
     """Cross-family blind pairwise judge and multi-chapter volume-arc reviewer."""
 
@@ -556,6 +685,7 @@ class PairwiseJudge:
         self.writer_model = writer_model.strip()
         self._rng = rng if rng is not None else random
 
+        _check_forbidden_judge_model(self.judge_model)
         _check_same_or_same_family_models(self.judge_model, self.writer_model)
 
     def _invoke_judge(
@@ -1409,13 +1539,207 @@ class PairwiseJudge:
 
         raise JudgeResponseError(f"{ctx_label}: exhausted contract retries.")
 
+    def outline_arc_review(
+        self,
+        outline_chapters: Sequence[Mapping[str, Any] | str],
+        volume_card: Optional[Mapping[str, Any]] = None,
+        *,
+        chapter_numbers: Optional[Sequence[int]] = None,
+        prev_volume_summary: Optional[Mapping[str, Any] | str] = None,
+        deterministic_report: Optional[Mapping[str, Any]] = None,
+    ) -> OutlineArcJudgeResult:
+        """Cross-family strong-model pre-writing review of a volume's chapter outlines."""
+        _check_forbidden_judge_model(self.judge_model)
+        _check_same_or_same_family_models(self.judge_model, self.writer_model)
+
+        if (
+            outline_chapters is None
+            or isinstance(outline_chapters, (str, bytes, bytearray))
+            or not isinstance(outline_chapters, SequenceABC)
+            or len(outline_chapters) == 0
+        ):
+            raise ValueError("outline_chapters must be a non-empty sequence of chapter outlines.")
+        if volume_card is not None and not isinstance(volume_card, MappingABC):
+            raise ValueError(
+                f"volume_card must be a Mapping or None, got {type(volume_card).__name__}."
+            )
+        if deterministic_report is not None and not isinstance(deterministic_report, MappingABC):
+            raise ValueError(
+                "deterministic_report must be a Mapping or None, "
+                f"got {type(deterministic_report).__name__}."
+            )
+
+        inferred_chs: List[int] = []
+        rendered_chapters: List[str] = []
+        for idx, item in enumerate(outline_chapters):
+            if isinstance(item, MappingABC):
+                raw_ch = item.get("chapter")
+                if chapter_numbers is None:
+                    if isinstance(raw_ch, bool) or not isinstance(raw_ch, int) or raw_ch < 1:
+                        raise ValueError(
+                            f"outline_chapters[{idx}]['chapter'] must be a positive int, got {raw_ch!r}."
+                        )
+                    ch_no = int(raw_ch)
+                else:
+                    ch_no = int(chapter_numbers[idx])
+                inferred_chs.append(ch_no)
+                rendered_chapters.append(
+                    f"--- 第 {ch_no} 章大纲 ---\n"
+                    + json.dumps(dict(item), ensure_ascii=False, indent=2)
+                )
+            elif isinstance(item, str) and item.strip():
+                ch_no = int(chapter_numbers[idx]) if chapter_numbers is not None else (idx + 1)
+                inferred_chs.append(ch_no)
+                rendered_chapters.append(f"--- 第 {ch_no} 章大纲 ---\n{item.strip()}")
+            else:
+                raise ValueError(
+                    f"outline_chapters[{idx}] must be a non-empty str or Mapping, got {type(item).__name__}."
+                )
+
+        if chapter_numbers is not None:
+            if isinstance(chapter_numbers, (str, bytes, bytearray)) or not isinstance(
+                chapter_numbers, SequenceABC
+            ):
+                raise ValueError("chapter_numbers must be a Sequence[int] or None.")
+            if len(chapter_numbers) != len(outline_chapters):
+                raise ValueError(
+                    f"chapter_numbers length ({len(chapter_numbers)}) must match "
+                    f"outline_chapters length ({len(outline_chapters)})."
+                )
+            resolved_chs: List[int] = []
+            for idx, ch_no in enumerate(chapter_numbers):
+                if isinstance(ch_no, bool) or not isinstance(ch_no, int) or ch_no < 1:
+                    raise ValueError(
+                        f"chapter_numbers[{idx}] must be a positive int, got {ch_no!r}."
+                    )
+                resolved_chs.append(int(ch_no))
+        else:
+            resolved_chs = inferred_chs
+
+        if len(set(resolved_chs)) != len(resolved_chs):
+            raise ValueError(f"Duplicate chapter numbers in outline_arc_review: {resolved_chs}.")
+        valid_chapter_set = set(resolved_chs)
+        sorted_chs = sorted(resolved_chs)
+
+        system_prompt = (
+            "你是资深网文总编，正在执行【开写前卷大纲反重复与弧光预审】。\n"
+            "你的目标是把「连续多章同构套路」「卷内同格复读」「搭档纯工具人化」「与前卷高相似复刻」拦截在写正文之前。\n"
+            "请重点审查以下 6 类结构性病灶：\n"
+            '- "同质化"：连续多章或卷内反复复用同一案件类型/破局手段/微物证套路\n'
+            '- "爽感疲劳"：打脸方式、拒加价反差或围观反馈单一，边际递减明显\n'
+            '- "工具人"：核心配角长期仅承担带路/望风/堵口/拍照等功能，缺乏独立动机、受挫与主导高光\n'
+            '- "原地踏步"：主线推进迟滞，多章反复堆叠同类小事件却无阶段突破\n'
+            '- "跑偏"：偏离本卷卷卡目标、核心卖点或设定边界\n'
+            '- "跨卷复刻"：重复上一卷的舞台、核心玩法、反派动机或触犯 forbidden_from_prev_volume 禁令\n'
+            "严重度分级与裁决硬约束：\n"
+            '- severity 只能取 "P0"（严重同构/跨卷复刻，必须拦下改纲）、"P1"（明显同格重复/工具人化，必须拦下改纲）、"P2"（轻微变奏建议，不阻断）；\n'
+            '- 只要存在任意 1 条 P0 或 P1，顶层 "verdict" 必须为 "FAIL" 且该条 repair_hint 非空；\n'
+            '- 若无 P0/P1（findings 为 [] 或仅有 P2），顶层 "verdict" 必须为 "PASS"；\n'
+            f"- findings[*].chapters 必须全部使用本次真实章号集合 {sorted_chs}。\n"
+            "只允许输出严格 JSON 对象（JSON 字符串值内部严禁使用英文双引号 \"，引用字词一律用中文单引号 ‘’）：\n"
+            '{"verdict": "PASS"|"FAIL", '
+            '"findings": [{"type": "同质化"|"原地踏步"|"爽感疲劳"|"工具人"|"跑偏"|"跨卷复刻", '
+            '"severity": "P0"|"P1"|"P2", "chapters": [int, ...], '
+            '"evidence": "具体依据（非空）", "repair_hint": "可执行改纲建议（P0/P1必填非空）"}], '
+            '"summary": "整卷大纲预审总结（非空）"}'
+        )
+
+        sections: List[str] = []
+        if volume_card is not None:
+            sections.append(
+                f"【本卷卷卡】\n{json.dumps(dict(volume_card), ensure_ascii=False, indent=2)}"
+            )
+        if prev_volume_summary is not None:
+            prev_text = (
+                prev_volume_summary.strip()
+                if isinstance(prev_volume_summary, str)
+                else json.dumps(dict(prev_volume_summary), ensure_ascii=False, indent=2)
+            )
+            if prev_text:
+                sections.append(f"【前卷大纲/套路对照（严禁复刻）】\n{prev_text}")
+        if deterministic_report is not None:
+            sections.append(
+                "【确定性大纲反重复检测摘要】\n"
+                + json.dumps(dict(deterministic_report), ensure_ascii=False, indent=2)
+            )
+        sections.append(
+            f"【待审本卷大纲章节（真实章号：{sorted_chs[0]}～{sorted_chs[-1]}，共 {len(sorted_chs)} 章）】\n\n"
+            + "\n\n".join(rendered_chapters)
+        )
+        sections.append(
+            "请严格输出 JSON 预审结论（有 P0/P1 必为 FAIL，无 P0/P1 必为 PASS，chapters 必须用真实章号）。"
+        )
+        base_user_prompt = "\n\n".join(sections)
+
+        ctx_label = "outline_arc_review"
+        max_contract_attempts = 2
+        retry_hint = ""
+        for contract_attempt in range(1, max_contract_attempts + 1):
+            user_prompt = (
+                base_user_prompt if not retry_hint else f"{base_user_prompt}\n\n{retry_hint}"
+            )
+            raw_content = self._invoke_judge(
+                request_id=(
+                    f"outline-arc-review-ch{sorted_chs[0]}-{sorted_chs[-1]}"
+                    if contract_attempt == 1
+                    else f"outline-arc-review-ch{sorted_chs[0]}-{sorted_chs[-1]}-fix{contract_attempt - 1}"
+                ),
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                chapter=sorted_chs[-1],
+                attempt=contract_attempt,
+                max_tokens=8192,
+                extra_meta={
+                    "judge_task": "outline_arc_review",
+                    "chapters": sorted_chs,
+                    "chapter_count": len(sorted_chs),
+                    "contract_attempt": contract_attempt,
+                },
+            )
+            try:
+                parsed = _parse_strict_json_object(raw_content, context=ctx_label)
+            except JudgeResponseError as parse_exc:
+                if contract_attempt < max_contract_attempts:
+                    retry_hint = (
+                        f"【JSON语法纠偏重审】你上一次输出不是合法 JSON：{parse_exc}\n"
+                        '请重新输出严格合法的 JSON 对象，字符串值内部严禁包含未转义英文双引号 "（请改用中文单引号 ‘’）。'
+                    )
+                    continue
+                raise
+
+            try:
+                verdict, validated_findings, summary = _validate_outline_arc_payload(
+                    parsed, valid_chapters=valid_chapter_set, context=ctx_label
+                )
+            except JudgeResponseError as contract_exc:
+                if contract_attempt < max_contract_attempts:
+                    retry_hint = (
+                        f"【格式纠偏重审】你上一次输出触发契约违规：{contract_exc}\n"
+                        f"findings[*].chapters 必须全部属于 {sorted_chs}；"
+                        f"type 必须属于 {sorted(VALID_OUTLINE_ARC_PROBLEM_TYPES)}；"
+                        '存在 P0/P1 时 verdict 必须为 "FAIL" 且 repair_hint 非空；无 P0/P1 时 verdict 必须为 "PASS"。只输出严格 JSON。'
+                    )
+                    continue
+                raise
+
+            return OutlineArcJudgeResult(
+                verdict=verdict,
+                findings=validated_findings,
+                summary=summary,
+                raw_response=raw_content,
+            )
+
+        raise JudgeResponseError(f"{ctx_label}: exhausted contract retries.")
+
 
 __all__ = [
     "ArcVerdict",
     "BLOCKING_CONTINUITY_SEVERITIES",
+    "BLOCKING_OUTLINE_ARC_SEVERITIES",
     "ContinuityJudgeResult",
     "JudgeResponseError",
     "LedgerAlignmentResult",
+    "OutlineArcJudgeResult",
     "PairwiseJudge",
     "PairwiseResult",
     "SameModelJudgeError",
@@ -1423,6 +1747,8 @@ __all__ = [
     "VALID_ARC_VERDICTS",
     "VALID_CONTINUITY_DIMENSIONS",
     "VALID_CONTINUITY_SEVERITIES",
+    "VALID_OUTLINE_ARC_PROBLEM_TYPES",
+    "VALID_OUTLINE_ARC_SEVERITIES",
     "VALID_PAIRWISE_RAW_WINNERS",
     "VALID_VOLUME_HEALTH_CHECK_IDS",
     "VALID_VOLUME_HEALTH_STATUSES",
