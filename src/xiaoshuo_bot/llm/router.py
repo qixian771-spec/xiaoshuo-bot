@@ -1,20 +1,26 @@
 from __future__ import annotations
 
-import dataclasses
-
 import base64
+import contextlib
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime
+import errno
 import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .anthropic_client import AnthropicProvider
 from .base import (
@@ -262,8 +268,76 @@ class RoleEndpointConfig:
         )
 
 
+_LEDGER_PATH_LOCKS_GUARD = threading.Lock()
+_LEDGER_PATH_LOCKS: Dict[str, threading.RLock] = {}
+_LEDGER_LOCK_TIMEOUT_SEC = 30.0
+_LEDGER_LOCK_POLL_SEC = 0.005
+
+
+def _get_ledger_path_lock(state_path: Path) -> threading.RLock:
+    """Return a process-wide re-entrant lock keyed by normalized resolved ledger path."""
+    key = os.path.normcase(str(state_path.resolve()))
+    with _LEDGER_PATH_LOCKS_GUARD:
+        lock = _LEDGER_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LEDGER_PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _ledger_file_lock(
+    state_path: Optional[Path],
+    *,
+    timeout_sec: float = _LEDGER_LOCK_TIMEOUT_SEC,
+) -> Iterator[None]:
+    """Acquire an inter-process sidecar `.lock` file around ledger disk I/O (no unlink)."""
+    if state_path is None:
+        yield
+        return
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    fp = lock_path.open("a+b")
+    locked = False
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    try:
+        while True:
+            try:
+                fp.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                retryable = (
+                    os.name == "nt"
+                    and exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN, None)
+                ) or (
+                    os.name != "nt"
+                    and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                )
+                if not retryable or time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out acquiring usage ledger lock '{lock_path}': {exc}"
+                    ) from exc
+                time.sleep(_LEDGER_LOCK_POLL_SEC)
+        yield
+    finally:
+        try:
+            if locked:
+                fp.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            fp.close()
+
+
 class UsageBudgetLedger:
-    """Thread-safe Shanghai-timezone (UTC+8) token, cost, and chapter circuit-breaker ledger."""
+    """Thread-safe and process-safe Shanghai-timezone (UTC+8) token, cost, and chapter circuit-breaker ledger."""
 
     def __init__(
         self,
@@ -280,11 +354,17 @@ class UsageBudgetLedger:
         )
         self.state_path = Path(state_path).resolve() if state_path else None
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI_TZ))
-        self._lock = threading.Lock()
+        self._lock = (
+            _get_ledger_path_lock(self.state_path)
+            if self.state_path is not None
+            else threading.RLock()
+        )
         self._daily: Dict[str, Dict[str, Any]] = {}
 
         if self.state_path and self.state_path.exists():
-            self._load_unlocked()
+            with self._lock:
+                with _ledger_file_lock(self.state_path):
+                    self._load_unlocked()
 
     def _today_key(self) -> str:
         dt = self._now_fn()
@@ -310,10 +390,21 @@ class UsageBudgetLedger:
         return bucket
 
     def _load_unlocked(self) -> None:
+        if not self.state_path or not self.state_path.exists():
+            return
         raw = self.state_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        if isinstance(data, dict) and isinstance(data.get("daily"), dict):
-            self._daily = dict(data["daily"])
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Invalid usage ledger JSON in '{self.state_path}': expected top-level object."
+            )
+        daily = data.get("daily")
+        if daily is not None and not isinstance(daily, dict):
+            raise ValueError(
+                f"Invalid usage ledger JSON in '{self.state_path}': 'daily' must be an object."
+            )
+        if isinstance(daily, dict):
+            self._daily = json.loads(json.dumps(daily))
 
     def _save_unlocked(self) -> None:
         if not self.state_path:
@@ -336,11 +427,22 @@ class UsageBudgetLedger:
             fh.write(serialized)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, self.state_path)
+        max_attempts = 10 if os.name == "nt" else 1
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_name, self.state_path)
+                break
+            except PermissionError:
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.02)
 
     def check_can_proceed(self, chapter: Optional[int] = None) -> None:
         """Raise BudgetCircuitBreakerError if daily budget or chapter cap has been reached."""
         with self._lock:
+            if self.state_path and self.state_path.exists():
+                with _ledger_file_lock(self.state_path):
+                    self._load_unlocked()
             date_key = self._today_key()
             bucket = self._ensure_bucket(date_key)
             if self.daily_budget_limit is not None:
@@ -392,91 +494,103 @@ class UsageBudgetLedger:
             computed_cost = float(cost_usd)
 
         with self._lock:
-            date_key = self._today_key()
-            bucket = self._ensure_bucket(date_key)
-            bucket["request_count"] += 1
-            bucket["input_tokens"] += in_tok
-            bucket["output_tokens"] += out_tok
-            bucket["estimated_cost_usd"] = round(bucket["estimated_cost_usd"] + computed_cost, 8)
+            with _ledger_file_lock(self.state_path):
+                if self.state_path and self.state_path.exists():
+                    self._load_unlocked()
+                date_key = self._today_key()
+                bucket = self._ensure_bucket(date_key)
+                bucket["request_count"] += 1
+                bucket["input_tokens"] += in_tok
+                bucket["output_tokens"] += out_tok
+                bucket["estimated_cost_usd"] = round(bucket["estimated_cost_usd"] + computed_cost, 8)
 
-            if chapter is not None and chapter > 0 and chapter not in bucket["chapters"]:
-                bucket["chapters"].append(int(chapter))
-                bucket["chapters"].sort()
+                if chapter is not None and chapter > 0 and chapter not in bucket["chapters"]:
+                    bucket["chapters"].append(int(chapter))
+                    bucket["chapters"].sort()
 
-            role_stats = bucket["by_role"].setdefault(
-                role,
-                {
-                    "model": model,
-                    "request_count": 0,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "estimated_cost_usd": 0.0,
-                },
-            )
-            role_stats["model"] = model
-            role_stats["request_count"] += 1
-            role_stats["input_tokens"] += in_tok
-            role_stats["output_tokens"] += out_tok
-            role_stats["estimated_cost_usd"] = round(
-                role_stats["estimated_cost_usd"] + computed_cost, 8
-            )
-
-            # Usage for an already-paid upstream call must never be discarded by raising here:
-            # record it, mark the breaker as tripped, and let the NEXT check_can_proceed() block.
-            tripped_reasons: List[str] = []
-            if (
-                self.daily_budget_limit is not None
-                and bucket["estimated_cost_usd"] > self.daily_budget_limit + 1e-12
-            ):
-                tripped_reasons.append(
-                    f"Daily budget exceeded for {date_key}: "
-                    f"spent=${bucket['estimated_cost_usd']:.6f} > limit=${self.daily_budget_limit:.6f}"
+                role_stats = bucket["by_role"].setdefault(
+                    role,
+                    {
+                        "model": model,
+                        "request_count": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "estimated_cost_usd": 0.0,
+                    },
                 )
-            if (
-                self.daily_chapter_limit is not None
-                and len(bucket["chapters"]) > self.daily_chapter_limit
-            ):
-                tripped_reasons.append(
-                    f"Daily chapter limit exceeded for {date_key}: "
-                    f"{len(bucket['chapters'])} > {self.daily_chapter_limit}"
+                role_stats["model"] = model
+                role_stats["request_count"] += 1
+                role_stats["input_tokens"] += in_tok
+                role_stats["output_tokens"] += out_tok
+                role_stats["estimated_cost_usd"] = round(
+                    role_stats["estimated_cost_usd"] + computed_cost, 8
                 )
-            if tripped_reasons:
-                bucket["tripped"] = True
-                bucket["tripped_reason"] = "; ".join(tripped_reasons)
 
-            self._save_unlocked()
+                # Usage for an already-paid upstream call must never be discarded by raising here:
+                # record it, mark the breaker as tripped, and let the NEXT check_can_proceed() block.
+                tripped_reasons: List[str] = []
+                if (
+                    self.daily_budget_limit is not None
+                    and bucket["estimated_cost_usd"] > self.daily_budget_limit + 1e-12
+                ):
+                    tripped_reasons.append(
+                        f"Daily budget exceeded for {date_key}: "
+                        f"spent=${bucket['estimated_cost_usd']:.6f} > limit=${self.daily_budget_limit:.6f}"
+                    )
+                if (
+                    self.daily_chapter_limit is not None
+                    and len(bucket["chapters"]) > self.daily_chapter_limit
+                ):
+                    tripped_reasons.append(
+                        f"Daily chapter limit exceeded for {date_key}: "
+                        f"{len(bucket['chapters'])} > {self.daily_chapter_limit}"
+                    )
+                if tripped_reasons:
+                    bucket["tripped"] = True
+                    bucket["tripped_reason"] = "; ".join(tripped_reasons)
 
-            return json.loads(json.dumps(bucket))
+                self._save_unlocked()
+
+                return json.loads(json.dumps(bucket))
 
     def record_chapter(self, chapter: int) -> Dict[str, Any]:
         """Explicitly mark a chapter as generated today and enforce daily_chapter_limit."""
         if chapter <= 0:
             raise ValueError("chapter must be positive.")
         with self._lock:
-            date_key = self._today_key()
-            bucket = self._ensure_bucket(date_key)
-            if chapter not in bucket["chapters"]:
-                if (
-                    self.daily_chapter_limit is not None
-                    and len(bucket["chapters"]) >= self.daily_chapter_limit
-                ):
-                    raise BudgetCircuitBreakerError(
-                        f"Daily chapter limit reached for {date_key}: "
-                        f"{len(bucket['chapters'])} >= {self.daily_chapter_limit}"
-                    )
-                bucket["chapters"].append(int(chapter))
-                bucket["chapters"].sort()
-                self._save_unlocked()
-            return json.loads(json.dumps(bucket))
+            with _ledger_file_lock(self.state_path):
+                if self.state_path and self.state_path.exists():
+                    self._load_unlocked()
+                date_key = self._today_key()
+                bucket = self._ensure_bucket(date_key)
+                if chapter not in bucket["chapters"]:
+                    if (
+                        self.daily_chapter_limit is not None
+                        and len(bucket["chapters"]) >= self.daily_chapter_limit
+                    ):
+                        raise BudgetCircuitBreakerError(
+                            f"Daily chapter limit reached for {date_key}: "
+                            f"{len(bucket['chapters'])} >= {self.daily_chapter_limit}"
+                        )
+                    bucket["chapters"].append(int(chapter))
+                    bucket["chapters"].sort()
+                    self._save_unlocked()
+                return json.loads(json.dumps(bucket))
 
     def get_summary(self, date_str: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
+            if self.state_path and self.state_path.exists():
+                with _ledger_file_lock(self.state_path):
+                    self._load_unlocked()
             key = date_str or self._today_key()
             bucket = self._ensure_bucket(key)
             return json.loads(json.dumps(bucket))
 
     def get_total_summary(self) -> Dict[str, Any]:
         with self._lock:
+            if self.state_path and self.state_path.exists():
+                with _ledger_file_lock(self.state_path):
+                    self._load_unlocked()
             total_reqs = sum(b["request_count"] for b in self._daily.values())
             total_in = sum(b["input_tokens"] for b in self._daily.values())
             total_out = sum(b["output_tokens"] for b in self._daily.values())
