@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..contracts import (
     BookRunStatus,
@@ -161,6 +161,7 @@ class StockpileDB:
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI_TZ))
         self.safety_cushion_target = int(safety_cushion_target)
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
@@ -168,11 +169,29 @@ class StockpileDB:
             isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        try:
+            self._init_schema()
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
+
+    def __enter__(self) -> StockpileDB:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def _now_dt(self) -> datetime:
         return shanghai_now(self._now_fn)
@@ -238,6 +257,7 @@ class StockpileDB:
                     quota_deferred_to_date TEXT NOT NULL DEFAULT '',
                     error_code TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (book_id, chapter),
@@ -351,13 +371,699 @@ class StockpileDB:
                     detected_at TEXT NOT NULL,
                     resolved_at TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS production_stats (
+                    book_id TEXT NOT NULL,
+                    chapter INTEGER NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    attempts_used INTEGER NOT NULL,
+                    rewrites_triggered INTEGER NOT NULL,
+                    char_count INTEGER NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    produced_at TEXT NOT NULL,
+                    PRIMARY KEY (book_id, chapter)
+                );
+
+                CREATE TABLE IF NOT EXISTS wizard_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    idea TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    choices_json TEXT NOT NULL DEFAULT '[]',
+                    options_json TEXT NOT NULL DEFAULT '[]',
+                    book_id TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    progress_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS model_switch_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    book_id TEXT NOT NULL DEFAULT '',
+                    book_title TEXT NOT NULL DEFAULT '',
+                    chapter INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL,
+                    event_type TEXT NOT NULL DEFAULT 'model_switched',
+                    from_model TEXT NOT NULL,
+                    to_model TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    status_code INTEGER,
+                    upstream_code TEXT NOT NULL DEFAULT '',
+                    retry_attempt INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 0,
+                    wait_seconds REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_model_switch_events_created
+                    ON model_switch_events(id DESC);
+
+                CREATE TABLE IF NOT EXISTS model_quotas (
+                    model TEXT PRIMARY KEY,
+                    model_label TEXT NOT NULL DEFAULT '',
+                    raw_model TEXT NOT NULL DEFAULT '',
+                    percent REAL NOT NULL,
+                    reset_at TEXT NOT NULL DEFAULT '',
+                    reset_at_raw TEXT NOT NULL DEFAULT '',
+                    shared_models_json TEXT NOT NULL DEFAULT '[]',
+                    role TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+            # Legacy schema migration for existing matrix.db databases created before T5.
+            wizard_cols = {
+                row[1] for row in cur.execute("PRAGMA table_info(wizard_sessions)").fetchall()
+            }
+            if "progress_json" not in wizard_cols:
+                cur.execute(
+                    "ALTER TABLE wizard_sessions ADD COLUMN progress_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "error_message" not in wizard_cols:
+                cur.execute(
+                    "ALTER TABLE wizard_sessions ADD COLUMN error_message TEXT NOT NULL DEFAULT ''"
+                )
+            # Legacy schema migration: per-chapter model recording on chapters & production_stats.
+            chapter_cols = {
+                row[1] for row in cur.execute("PRAGMA table_info(chapters)").fetchall()
+            }
+            if "model" not in chapter_cols:
+                cur.execute(
+                    "ALTER TABLE chapters ADD COLUMN model TEXT NOT NULL DEFAULT ''"
+                )
+            prod_stat_cols = {
+                row[1] for row in cur.execute("PRAGMA table_info(production_stats)").fetchall()
+            }
+            if "model" not in prod_stat_cols:
+                cur.execute(
+                    "ALTER TABLE production_stats ADD COLUMN model TEXT NOT NULL DEFAULT ''"
+                )
+            # Legacy schema migration: rate_limit_retry & model_restored metadata on model_switch_events.
+            switch_cols = {
+                row[1] for row in cur.execute("PRAGMA table_info(model_switch_events)").fetchall()
+            }
+            if "event_type" not in switch_cols:
+                cur.execute(
+                    "ALTER TABLE model_switch_events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'model_switched'"
+                )
+            if "retry_attempt" not in switch_cols:
+                cur.execute(
+                    "ALTER TABLE model_switch_events ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0"
+                )
+            if "max_retries" not in switch_cols:
+                cur.execute(
+                    "ALTER TABLE model_switch_events ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0"
+                )
+            if "wait_seconds" not in switch_cols:
+                cur.execute(
+                    "ALTER TABLE model_switch_events ADD COLUMN wait_seconds REAL NOT NULL DEFAULT 0.0"
+                )
+            cur.close()
+            self._migrate_legacy_manual_pause_books_unlocked()
+
+    def _migrate_legacy_manual_pause_books_unlocked(self) -> int:
+        """Migrate legacy manually paused books (old PAUSED or manual PAUSED_QUOTA_EXHAUSTED) to PAUSED_MANUAL."""
+        manual_markers = (
+            "manually paused",
+            "manual pause",
+            "手动暂停",
+            "人工暂停",
+            "t5 试跑完成",
+        )
+        quota_markers = (
+            "quota",
+            "budget",
+            "429",
+            "exhausted",
+            "exceeded",
+            "circuit",
+            "额度",
+            "预算",
+        )
+        rows = self._conn.execute(
+            """
+            SELECT book_id, status, paused_reason
+            FROM books
+            WHERE status IN ('PAUSED', ?)
+            """,
+            (BookRunStatus.PAUSED_QUOTA_EXHAUSTED.value,),
+        ).fetchall()
+        migrated = 0
+        now_iso = self._now_iso()
+        for row in rows:
+            status = str(row["status"] or "")
+            reason = str(row["paused_reason"] or "")
+            low = reason.strip().lower()
+            should_migrate = False
+            if status == "PAUSED":
+                should_migrate = True
+            elif status == BookRunStatus.PAUSED_QUOTA_EXHAUSTED.value:
+                has_manual = any(m in low for m in manual_markers)
+                has_quota = any(q in low for q in quota_markers)
+                if has_manual and not has_quota:
+                    should_migrate = True
+            if should_migrate:
+                self._conn.execute(
+                    """
+                    UPDATE books
+                    SET status = ?, updated_at = ?
+                    WHERE book_id = ?
+                    """,
+                    (BookRunStatus.PAUSED_MANUAL.value, now_iso, str(row["book_id"])),
+                )
+                migrated += 1
+        return migrated
+
+    def migrate_legacy_manual_pause_books(self) -> int:
+        with self._lock:
+            return self._migrate_legacy_manual_pause_books_unlocked()
 
     def get_journal_mode(self) -> str:
         with self._lock:
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
+
+    # -----------------------------------------------------------------------
+    # Model Switch Audit Events (WorkBuddy whitelist rotation log)
+    # -----------------------------------------------------------------------
+    def record_model_switch(
+        self,
+        *,
+        role: str,
+        from_model: str,
+        to_model: str,
+        reason: str,
+        book_id: str = "",
+        book_title: str = "",
+        chapter: int = 0,
+        status_code: Optional[int] = None,
+        upstream_code: str = "",
+        event_type: str = "model_switched",
+        retry_attempt: int = 0,
+        max_retries: int = 0,
+        wait_seconds: float = 0.0,
+        created_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ts = (created_at or "").strip() or self._now_iso()
+        clean_type = str(event_type or "model_switched").strip() or "model_switched"
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO model_switch_events
+                    (book_id, book_title, chapter, role, event_type, from_model, to_model,
+                     reason, status_code, upstream_code, retry_attempt, max_retries, wait_seconds, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(book_id or ""),
+                    str(book_title or ""),
+                    int(chapter or 0),
+                    str(role or ""),
+                    clean_type,
+                    str(from_model or ""),
+                    str(to_model or ""),
+                    str(reason or ""),
+                    int(status_code) if status_code is not None else None,
+                    str(upstream_code or ""),
+                    int(retry_attempt or 0),
+                    int(max_retries or 0),
+                    float(wait_seconds or 0.0),
+                    ts,
+                ),
+            )
+            event_id = int(cur.lastrowid or 0)
+        return {
+            "id": event_id,
+            "book_id": str(book_id or ""),
+            "book_title": str(book_title or ""),
+            "chapter": int(chapter or 0),
+            "role": str(role or ""),
+            "event_type": clean_type,
+            "from_model": str(from_model or ""),
+            "to_model": str(to_model or ""),
+            "reason": str(reason or ""),
+            "status_code": int(status_code) if status_code is not None else None,
+            "upstream_code": str(upstream_code or ""),
+            "retry_attempt": int(retry_attempt or 0),
+            "max_retries": int(max_retries or 0),
+            "wait_seconds": float(wait_seconds or 0.0),
+            "created_at": ts,
+        }
+
+    def list_model_switch_events(
+        self,
+        *,
+        book_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            if book_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, book_id, book_title, chapter, role, event_type, from_model, to_model,
+                           reason, status_code, upstream_code, retry_attempt, max_retries, wait_seconds, created_at
+                    FROM model_switch_events
+                    WHERE book_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (str(book_id), safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, book_id, book_title, chapter, role, event_type, from_model, to_model,
+                           reason, status_code, upstream_code, retry_attempt, max_retries, wait_seconds, created_at
+                    FROM model_switch_events
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "book_id": str(r["book_id"] or ""),
+                "book_title": str(r["book_title"] or ""),
+                "chapter": int(r["chapter"] or 0),
+                "role": str(r["role"] or ""),
+                "event_type": str(r["event_type"] or "model_switched"),
+                "from_model": str(r["from_model"] or ""),
+                "to_model": str(r["to_model"] or ""),
+                "reason": str(r["reason"] or ""),
+                "status_code": int(r["status_code"]) if r["status_code"] is not None else None,
+                "upstream_code": str(r["upstream_code"] or ""),
+                "retry_attempt": int(r["retry_attempt"] or 0),
+                "max_retries": int(r["max_retries"] or 0),
+                "wait_seconds": float(r["wait_seconds"] or 0.0),
+                "created_at": str(r["created_at"] or ""),
+            }
+            for r in rows
+        ]
+
+    # -----------------------------------------------------------------------
+    # WorkBuddy Model Quota Snapshots (usage.quota persistence)
+    # -----------------------------------------------------------------------
+    def upsert_model_quota(
+        self,
+        *,
+        model: str,
+        percent: float,
+        reset_at: str = "",
+        reset_at_raw: str = "",
+        model_label: str = "",
+        raw_model: str = "",
+        shared_models: Sequence[str] = (),
+        role: str = "",
+        updated_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_model = str(model or "").strip()
+        if not clean_model:
+            raise ValueError("model cannot be empty")
+        clean_label = str(model_label or "").strip() or clean_model
+        clean_raw = str(raw_model or "").strip() or clean_model
+        clean_reset = str(reset_at or "").strip()
+        clean_reset_raw = str(reset_at_raw or "").strip()
+        clean_shared = [str(x).strip() for x in (shared_models or ()) if str(x).strip()]
+        clean_role = str(role or "").strip()
+        ts = (updated_at or "").strip() or self._now_iso()
+        pct = round(float(percent), 2)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO model_quotas
+                    (model, model_label, raw_model, percent, reset_at, reset_at_raw,
+                     shared_models_json, role, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model) DO UPDATE SET
+                    model_label = excluded.model_label,
+                    raw_model = excluded.raw_model,
+                    percent = excluded.percent,
+                    reset_at = excluded.reset_at,
+                    reset_at_raw = excluded.reset_at_raw,
+                    shared_models_json = excluded.shared_models_json,
+                    role = excluded.role,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_model,
+                    clean_label,
+                    clean_raw,
+                    pct,
+                    clean_reset,
+                    clean_reset_raw,
+                    json.dumps(clean_shared, ensure_ascii=False),
+                    clean_role,
+                    ts,
+                ),
+            )
+        return {
+            "model": clean_model,
+            "model_label": clean_label,
+            "raw_model": clean_raw,
+            "percent": pct,
+            "reset_at": clean_reset,
+            "reset_at_raw": clean_reset_raw,
+            "shared_models": clean_shared,
+            "role": clean_role,
+            "updated_at": ts,
+        }
+
+    def list_model_quotas(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model, model_label, raw_model, percent, reset_at, reset_at_raw,
+                       shared_models_json, role, updated_at
+                FROM model_quotas
+                ORDER BY updated_at DESC, model ASC
+                """
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            try:
+                shared = json.loads(r["shared_models_json"] or "[]")
+                if not isinstance(shared, list):
+                    shared = []
+            except json.JSONDecodeError:
+                shared = []
+            out.append(
+                {
+                    "model": str(r["model"] or ""),
+                    "model_label": str(r["model_label"] or ""),
+                    "raw_model": str(r["raw_model"] or ""),
+                    "percent": float(r["percent"]),
+                    "reset_at": str(r["reset_at"] or ""),
+                    "reset_at_raw": str(r["reset_at_raw"] or ""),
+                    "shared_models": [str(x) for x in shared if str(x).strip()],
+                    "role": str(r["role"] or ""),
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+            )
+        return out
+
+    # -----------------------------------------------------------------------
+    # Production KPI (写稿耗时 vs 重写率)
+    # -----------------------------------------------------------------------
+    def record_production_stat(
+        self,
+        book_id: str,
+        chapter: int,
+        *,
+        duration_sec: float,
+        attempts_used: int,
+        rewrites_triggered: int,
+        char_count: int,
+        model: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO production_stats
+                    (book_id, chapter, duration_sec, attempts_used, rewrites_triggered, char_count, model, produced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id, chapter) DO UPDATE SET
+                    duration_sec = excluded.duration_sec,
+                    attempts_used = excluded.attempts_used,
+                    rewrites_triggered = excluded.rewrites_triggered,
+                    char_count = excluded.char_count,
+                    model = excluded.model,
+                    produced_at = excluded.produced_at
+                """,
+                (
+                    book_id,
+                    int(chapter),
+                    float(duration_sec),
+                    int(attempts_used),
+                    int(rewrites_triggered),
+                    int(char_count),
+                    str(model or "").strip(),
+                    self._now_iso(),
+                ),
+            )
+
+    def get_production_kpi(self, book_id: Optional[str] = None) -> Dict[str, Any]:
+        where = "WHERE book_id = ?" if book_id else ""
+        params: Tuple[Any, ...] = (book_id,) if book_id else ()
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS chapters,
+                       COALESCE(AVG(duration_sec), 0) AS avg_duration_sec,
+                       COALESCE(SUM(CASE WHEN rewrites_triggered > 0 THEN 1 ELSE 0 END), 0) AS rewritten,
+                       COALESCE(AVG(attempts_used), 0) AS avg_attempts,
+                       COALESCE(SUM(char_count), 0) AS total_chars
+                FROM production_stats {where}
+                """,
+                params,
+            ).fetchone()
+        chapters = int(row["chapters"])
+        return {
+            "chapters": chapters,
+            "avg_duration_sec": round(float(row["avg_duration_sec"]), 1),
+            "rewrite_rate": round(int(row["rewritten"]) / chapters, 4) if chapters else 0.0,
+            "avg_attempts": round(float(row["avg_attempts"]), 2),
+            "total_chars": int(row["total_chars"]),
+        }
+
+    def get_public_production_metrics(self, book_id: Optional[str] = None) -> Dict[str, Any]:
+        """Compute sanitized production metrics (today count, avg duration, first-pass rate) from real stats."""
+        today_date = self._now_dt().strftime("%Y-%m-%d")
+        where = "WHERE book_id = ?" if book_id else ""
+        params: Tuple[Any, ...] = (book_id,) if book_id else ()
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT COUNT(*) AS chapters,
+                       COALESCE(AVG(duration_sec), 0) AS avg_duration_sec,
+                       COALESCE(SUM(CASE WHEN attempts_used <= 1 THEN 1 ELSE 0 END), 0) AS first_pass,
+                       COALESCE(AVG(attempts_used), 0) AS avg_attempts,
+                       COALESCE(SUM(char_count), 0) AS total_chars,
+                       MAX(produced_at) AS latest_produced_at
+                FROM production_stats {where}
+                """,
+                params,
+            ).fetchone()
+            if book_id:
+                today_row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM production_stats
+                    WHERE book_id = ? AND produced_at LIKE ?
+                    """,
+                    (book_id, f"{today_date}%"),
+                ).fetchone()
+                latest_row = self._conn.execute(
+                    """
+                    SELECT model, produced_at FROM production_stats
+                    WHERE book_id = ?
+                    ORDER BY produced_at DESC, chapter DESC LIMIT 1
+                    """,
+                    (book_id,),
+                ).fetchone()
+            else:
+                today_row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM production_stats
+                    WHERE produced_at LIKE ?
+                    """,
+                    (f"{today_date}%",),
+                ).fetchone()
+                latest_row = self._conn.execute(
+                    """
+                    SELECT model, produced_at FROM production_stats
+                    ORDER BY produced_at DESC, chapter DESC LIMIT 1
+                    """
+                ).fetchone()
+        chapters = int(row["chapters"] or 0)
+        first_pass = int(row["first_pass"] or 0)
+        return {
+            "today_date": today_date,
+            "today_chapters": int(today_row["cnt"] or 0) if today_row else 0,
+            "total_chapters_written": chapters,
+            "avg_duration_sec": round(float(row["avg_duration_sec"] or 0.0), 1),
+            "first_pass_rate": round(first_pass / chapters, 4) if chapters else 0.0,
+            "first_pass_count": first_pass,
+            "avg_attempts": round(float(row["avg_attempts"] or 0.0), 2),
+            "total_chars": int(row["total_chars"] or 0),
+            "latest_produced_at": str(latest_row["produced_at"] or "") if latest_row else "",
+            "latest_model": str(latest_row["model"] or "") if latest_row else "",
+        }
+
+    # -----------------------------------------------------------------------
+    # Admin new-book wizard sessions
+    # -----------------------------------------------------------------------
+    def create_wizard_session(self, session_id: str, idea: str, options: List[Dict[str, Any]]) -> None:
+        now = self._now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO wizard_sessions
+                    (session_id, idea, status, step_index, choices_json, options_json, progress_json, created_at, updated_at)
+                VALUES (?, ?, 'IN_PROGRESS', 0, '[]', ?, '{}', ?, ?)
+                """,
+                (session_id, idea, json.dumps(options, ensure_ascii=False), now, now),
+            )
+
+    @staticmethod
+    def _row_to_wizard_session(row: sqlite3.Row) -> Dict[str, Any]:
+        raw_prog = row["progress_json"] if "progress_json" in row.keys() else "{}"
+        progress = json.loads(raw_prog) if raw_prog else {}
+        return {
+            "session_id": row["session_id"],
+            "idea": row["idea"],
+            "status": row["status"],
+            "step_index": int(row["step_index"]),
+            "choices": json.loads(row["choices_json"]),
+            "options": json.loads(row["options_json"]),
+            "book_id": row["book_id"],
+            "error_message": row["error_message"],
+            "progress": progress,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_wizard_session(self, session_id: str) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wizard_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Wizard session '{session_id}' not found")
+        return self._row_to_wizard_session(row)
+
+    def update_wizard_session(
+        self,
+        session_id: str,
+        *,
+        status: str,
+        step_index: int,
+        choices: List[Dict[str, Any]],
+        options: List[Dict[str, Any]],
+        book_id: str = "",
+        error_message: str = "",
+        progress: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        now = self._now_iso()
+        with self._lock:
+            if progress is None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE wizard_sessions
+                    SET status = ?, step_index = ?, choices_json = ?, options_json = ?,
+                        book_id = ?, error_message = ?, updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (
+                        status,
+                        int(step_index),
+                        json.dumps(choices, ensure_ascii=False),
+                        json.dumps(options, ensure_ascii=False),
+                        book_id,
+                        error_message,
+                        now,
+                        session_id,
+                    ),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE wizard_sessions
+                    SET status = ?, step_index = ?, choices_json = ?, options_json = ?,
+                        book_id = ?, error_message = ?, progress_json = ?, updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (
+                        status,
+                        int(step_index),
+                        json.dumps(choices, ensure_ascii=False),
+                        json.dumps(options, ensure_ascii=False),
+                        book_id,
+                        error_message,
+                        json.dumps(dict(progress), ensure_ascii=False),
+                        now,
+                        session_id,
+                    ),
+                )
+            if cur.rowcount != 1:
+                raise KeyError(f"Wizard session '{session_id}' not found")
+
+    def update_wizard_progress(self, session_id: str, progress: Mapping[str, Any]) -> None:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE wizard_sessions
+                SET progress_json = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (json.dumps(dict(progress), ensure_ascii=False), now, session_id),
+            )
+            if cur.rowcount != 1:
+                raise KeyError(f"Wizard session '{session_id}' not found")
+
+    def fail_interrupted_planning_sessions(
+        self, reason: str = "服务重启中断了立项，请重新点确认"
+    ) -> int:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE wizard_sessions
+                SET status = 'FAILED', error_message = ?, updated_at = ?
+                WHERE status = 'PLANNING'
+                """,
+                (reason, now),
+            )
+            return int(cur.rowcount)
+
+    def try_start_wizard_planning(
+        self,
+        session_id: str,
+        *,
+        initial_progress: Mapping[str, Any],
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Atomically transition READY_TO_CONFIRM/FAILED -> PLANNING if no session is currently PLANNING.
+
+        Returns (code, session_or_none) where code is:
+        - "OK": transitioned and session returned
+        - "BUSY_SELF": this session is already PLANNING
+        - "BUSY_OTHER": another session is currently PLANNING
+        - "INVALID_STATUS:<status>": session is not READY_TO_CONFIRM or FAILED
+        """
+        now = self._now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wizard_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Wizard session '{session_id}' not found")
+            current_status = str(row["status"])
+            if current_status == "PLANNING":
+                return "BUSY_SELF", None
+            if current_status not in ("READY_TO_CONFIRM", "FAILED"):
+                return f"INVALID_STATUS:{current_status}", None
+            busy_other = self._conn.execute(
+                "SELECT session_id FROM wizard_sessions WHERE status = 'PLANNING' AND session_id != ? LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if busy_other is not None:
+                return "BUSY_OTHER", None
+            self._conn.execute(
+                """
+                UPDATE wizard_sessions
+                SET status = 'PLANNING', options_json = '[]', error_message = '',
+                    progress_json = ?, updated_at = ?
+                WHERE session_id = ? AND status IN ('READY_TO_CONFIRM', 'FAILED')
+                """,
+                (json.dumps(dict(initial_progress), ensure_ascii=False), now, session_id),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM wizard_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            assert updated is not None
+            return "OK", self._row_to_wizard_session(updated)
 
     # -----------------------------------------------------------------------
     # Book CRUD & Status
@@ -661,6 +1367,7 @@ class StockpileDB:
         locked: bool = False,
         char_count: Optional[int] = None,
         overwrite_if_stockpiled: bool = True,
+        model: str = "",
     ) -> ChapterStatusItem:
         if chapter <= 0:
             raise ValueError(f"chapter must be positive, got {chapter}")
@@ -668,6 +1375,7 @@ class StockpileDB:
             raise ValueError(f"Chapter {chapter} body cannot be empty")
         computed_sha = sha256.strip() or hashlib.sha256(body.encode("utf-8")).hexdigest()
         computed_chars = int(char_count) if char_count is not None else count_non_ws_chars(body)
+        cleaned_model = str(model or "").strip()
         now_iso = self._now_iso()
 
         with self._lock:
@@ -687,7 +1395,7 @@ class StockpileDB:
                     """
                     UPDATE chapters
                     SET public_title = ?, body = ?, author_note = ?, char_count = ?,
-                        sha256 = ?, locked = ?, updated_at = ?
+                        sha256 = ?, locked = ?, model = ?, updated_at = ?
                     WHERE book_id = ? AND chapter = ?
                     """,
                     (
@@ -697,6 +1405,7 @@ class StockpileDB:
                         computed_chars,
                         computed_sha,
                         1 if locked else 0,
+                        cleaned_model,
                         now_iso,
                         book_id,
                         chapter,
@@ -707,8 +1416,8 @@ class StockpileDB:
                     """
                     INSERT INTO chapters (
                         book_id, chapter, public_title, body, author_note, char_count,
-                        sha256, locked, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        sha256, locked, status, model, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         book_id,
@@ -720,6 +1429,7 @@ class StockpileDB:
                         computed_sha,
                         1 if locked else 0,
                         StockpileStatus.STOCKPILED.value,
+                        cleaned_model,
                         now_iso,
                         now_iso,
                     ),
@@ -731,6 +1441,7 @@ class StockpileDB:
             return self._row_to_chapter_item(row)
 
     def _row_to_chapter_item(self, row: sqlite3.Row) -> ChapterStatusItem:
+        row_keys = set(row.keys())
         return ChapterStatusItem(
             chapter=int(row["chapter"]),
             public_title=str(row["public_title"]),
@@ -742,6 +1453,7 @@ class StockpileDB:
             scheduled_at=str(row["scheduled_at"]),
             published_at=str(row["published_at"]),
             error_message=str(row["error_message"]),
+            model=str(row["model"] or "") if "model" in row_keys else "",
         )
 
     def list_chapters(self, book_id: str) -> List[ChapterStatusItem]:

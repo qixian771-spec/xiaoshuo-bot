@@ -257,6 +257,11 @@ class _MatrixSimState:
         ally_name = names[1]
         rival_name = names[2]
 
+        golden_beats = {
+            1: "破局激活与首笔立威",
+            2: "升级验证与规则边界试探",
+            3: "人前显圣与新地图铺路",
+        }
         scenes = []
         for ch in range(1, 16):
             pol = "burst" if ch % 2 == 1 else "suppress"
@@ -276,7 +281,7 @@ class _MatrixSimState:
                     "stop_condition": "反派吃瘪退场并引出下一环",
                     "min_chars": 1500,
                     "max_chars": 4500,
-                    "beat_type": "打脸反转" if ch % 2 == 1 else "危机加码",
+                    "beat_type": golden_beats.get(ch, "打脸反转" if ch % 2 == 1 else "危机加码"),
                     "emotion_polarity": pol,
                     "cliffhanger_hook": "更高层审计电话打进办公室",
                     "segment_comment_cue": "系统余额暴涨瞬间",
@@ -288,6 +293,25 @@ class _MatrixSimState:
             {"chapter": i, "title": f"总纲节点{i}", "summary": f"第{i}章核心爽点推进"}
             for i in range(1, 101)
         ]
+        range_m = re.search(r"本批章号范围[:：]\s*第\s*(\d+)\s*章\s*~\s*第\s*(\d+)\s*章", usr_txt)
+        if "阶段: scenes" in usr_txt:
+            start_ch = int(range_m.group(1)) if range_m else 1
+            end_ch = int(range_m.group(2)) if range_m else len(scenes)
+            return json.dumps(
+                {"scenes": [s for s in scenes if start_ch <= s["chapter"] <= end_ch]},
+                ensure_ascii=False,
+            )
+        if "阶段: master_outline" in usr_txt:
+            start_ch = int(range_m.group(1)) if range_m else 1
+            end_ch = int(range_m.group(2)) if range_m else len(master_outline)
+            return json.dumps(
+                {
+                    "master_outline": [
+                        item for item in master_outline if start_ch <= item["chapter"] <= end_ch
+                    ]
+                },
+                ensure_ascii=False,
+            )
         return json.dumps(
             {
                 "project": {
@@ -378,8 +402,6 @@ class _MatrixSimState:
                 "volume_cap_locks": [
                     {"ledger_key": "cash_wan", "volume": 1, "max_value": 10000, "unit": "万元"}
                 ],
-                "scenes": scenes,
-                "master_outline": master_outline,
             },
             ensure_ascii=False,
         )

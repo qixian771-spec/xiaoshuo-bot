@@ -24,8 +24,11 @@
     CPA_USAGE: "/api/cpa/usage",
     CPA_OAUTH: "/api/cpa/oauth",
     CPA_BINDINGS: "/api/cpa/bindings",
+    MODEL_SWITCHES: "/api/model-switches",
+    MODEL_QUOTAS: "/api/model-quotas",
     COMPANION_RESUME: "/api/companion/resume",
     EVENTS_STREAM: "/api/events/stream",
+    PRODUCTION_KPI: "/api/production/kpi",
   });
 
   const SSE_EVENTS = Object.freeze({
@@ -44,6 +47,11 @@
     METRICS_COLLECTED: "metrics_collected",
     RACING_DECISION: "racing_decision",
     CPA_QUOTA_ALERT: "cpa_quota_alert",
+    PIPELINE_STAGE: "pipeline_stage",
+    PIPELINE_TOKEN_USAGE: "pipeline_token_usage",
+    PIPELINE_GATE_REPORT: "pipeline_gate_report",
+    PIPELINE_MODEL_EVENT: "pipeline_model_event",
+    PIPELINE_CHAPTER_LOCKED: "pipeline_chapter_locked",
   });
 
   const CPA_ROLES = Object.freeze([
@@ -54,10 +62,13 @@
     { role: "image", label: "封面生图 (image)" },
   ]);
 
+  // Private studio & export-only UI gate (22A/23A: keep backend & contract code, hide racing-matrix & companion UI)
+  const PRIVATE_STUDIO_MODE = true;
+
   const VIEW_META = Object.freeze({
     overview: {
-      title: "矩阵总览与安全垫监控台",
-      subtitle: "10 章安全垫水位调度 · <6 章置顶抢产 · 马甲隔离监控",
+      title: "书目总览",
+      subtitle: "私人创作控制台 · 仅导出人工发布 · 实时门禁监控",
     },
     create: {
       title: "三源爆款立项舱",
@@ -72,23 +83,32 @@
       subtitle: "流式推送章节生产、AI-TIC-CHECK 门禁、四维打分与手术刀精修对比",
     },
     reader: {
-      title: "分章阅读、锁章与一鱼多吃下载中心",
+      title: "分章阅读、锁章与导出中心",
       subtitle: "纯净正文与物理隔离作者有话说 · 锁章防覆盖 · 多平台标准打包",
     },
   });
 
   const BOOK_STATUS_LABELS = Object.freeze({
-    ACTIVE: { text: "连载生产中", cls: "tag-emerald" },
+    ACTIVE: { text: "写作中", cls: "tag-emerald" },
     ISOLATED_GATE_FAILURE: { text: "门禁故障隔离", cls: "tag-gold" },
     PAUSED_AUTH_CAPTCHA: { text: "验证码/登录挂起", cls: "tag-danger" },
-    PAUSED_QUOTA_EXHAUSTED: { text: "CPA 额度耗尽", cls: "tag-danger" },
+    PAUSED_QUOTA_EXHAUSTED: { text: "超预算 / 额度熔断", cls: "tag-danger" },
+    PAUSED_MANUAL: { text: "手动暂停", cls: "tag-slate" },
     CUT_LOSS: { text: "已止损切书", cls: "tag-purple" },
     COMPLETED: { text: "已完结", cls: "tag-cyan" },
-    PAUSED: { text: "手动暂停", cls: "tag-gold" },
+    PAUSED: { text: "手动暂停", cls: "tag-slate" },
+  });
+
+  // Reusable alert kinds for Q14 quota/budget circuit-breaker and WorkBuddy model rotation
+  const MODEL_QUOTA_ALERT_KINDS = Object.freeze({
+    QUOTA_EXHAUSTED: "quota_exhausted",
+    MODEL_SWITCHED: "model_switched",
+    RATE_LIMIT_RETRY: "rate_limit_retry",
+    MODEL_RESTORED: "model_restored",
   });
 
   const CHAPTER_STATUS_LABELS = Object.freeze({
-    STOCKPILED: { text: "已囤稿待发", cls: "tag-emerald" },
+    STOCKPILED: { text: "已过审成稿", cls: "tag-emerald" },
     LEASED: { text: "伴侣租约中", cls: "tag-cyan" },
     DRAFT_SAVED: { text: "已存草稿箱", cls: "tag-gold" },
     SCHEDULED: { text: "已定时发布", cls: "tag-purple" },
@@ -111,7 +131,10 @@
     cpaUsage: null,
     cpaModels: [],
     cpaBindings: {},
+    modelQuotas: [],
     captchaAlerts: new Map(),
+    modelQuotaAlerts: new Map(),
+    dismissedQuotaAlertIds: new Set(),
     liveEvents: [],
     sseConnected: false,
     sseConnecting: false,
@@ -283,6 +306,9 @@
   }
 
   function switchView(viewName) {
+    if (PRIVATE_STUDIO_MODE && viewName === "create") {
+      viewName = "overview";
+    }
     if (!VIEW_META[viewName]) {
       return;
     }
@@ -311,6 +337,7 @@
     if (subEl) {
       subEl.textContent = meta.subtitle;
     }
+    document.title = meta.title + " · xiaoshuo-bot";
 
     if (viewName === "create" && state.genres.length === 0) {
       loadGenres();
@@ -381,8 +408,156 @@
       populateBookSelects();
       renderCaptchaBanner();
     } catch (err) {
-      showToast("加载矩阵书籍失败：" + err.message, "err");
+      showToast("加载书目失败：" + err.message, "err");
     }
+  }
+
+  async function loadProductionKpi() {
+    try {
+      const kpi = await apiRequest(API_ROUTES.PRODUCTION_KPI, { method: "GET" });
+      const value = document.getElementById("kpi-production");
+      const hint = document.getElementById("kpi-production-hint");
+      if (!kpi.chapters) {
+        value.textContent = "— / —";
+        hint.textContent = "还没有成稿章节";
+        return;
+      }
+      value.textContent = Math.round(kpi.avg_duration_sec) + "s / " + (kpi.rewrite_rate * 100).toFixed(1) + "%";
+      hint.textContent = "共 " + kpi.chapters + " 章，平均每章尝试 " + kpi.avg_attempts + " 次";
+    } catch (err) {
+      showToast("加载写稿效率看板失败：" + err.message, "err");
+    }
+  }
+
+  function formatShanghaiTimestamp(rawValue, opts) {
+    const raw = String(rawValue || "").trim();
+    if (!raw) {
+      return "—";
+    }
+    const parsed = new Date(raw);
+    if (Number.isNaN(parsed.getTime())) {
+      return raw;
+    }
+    try {
+      return new Intl.DateTimeFormat("zh-CN", Object.assign({
+        timeZone: "Asia/Shanghai",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }, opts || {})).format(parsed);
+    } catch (err) {
+      return raw;
+    }
+  }
+
+  function formatQuotaPercent(percent) {
+    const num = Number(percent);
+    if (!Number.isFinite(num)) {
+      return "—";
+    }
+    const rounded = Math.round(num * 100) / 100;
+    return (Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)) + "%";
+  }
+
+  function renderModelQuotas() {
+    const targets = [
+      document.getElementById("model-quotas-grid"),
+      document.getElementById("cpa-model-quotas-grid"),
+    ].filter(Boolean);
+    if (targets.length === 0) {
+      return;
+    }
+    const quotas = Array.isArray(state.modelQuotas) ? state.modelQuotas : [];
+    if (quotas.length === 0) {
+      targets.forEach(function (el) {
+        el.innerHTML = '<div class="empty-state">暂无白名单模型额度记录，待首次调用 WorkBuddy 模型后自动显示。</div>';
+      });
+      return;
+    }
+
+    targets.forEach(function (el) {
+      el.innerHTML = quotas.map(function (item) {
+        const label = String(item.label || item.model || "未知模型");
+        const modelId = String(item.model || "");
+        const hasQuota = Boolean(item.has_quota) && item.percent !== null && item.percent !== undefined && Number.isFinite(Number(item.percent));
+        const rawPct = hasQuota ? Number(item.percent) : 0;
+        const clampedPct = Math.max(0, Math.min(100, rawPct));
+        const levelCls = !hasQuota
+          ? "is-empty"
+          : rawPct >= 90
+            ? "is-danger"
+            : rawPct >= 70
+              ? "is-warn"
+              : "is-safe";
+        const roleTag = item.manual_only
+          ? '<span class="tag tag-purple">仅手动指定</span>'
+          : item.in_rotation
+            ? '<span class="tag tag-cyan">自动轮换</span>'
+            : '<span class="tag">已配置</span>';
+        const pctText = hasQuota ? ("已用 " + formatQuotaPercent(rawPct)) : "暂未上报";
+        const resetText = hasQuota && item.reset_at
+          ? formatShanghaiTimestamp(item.reset_at)
+          : "—";
+        const updatedText = hasQuota && item.updated_at
+          ? formatShanghaiTimestamp(item.updated_at, { year: undefined })
+          : "尚未收到该模型响应";
+        const bareModelId = modelId.indexOf("/") !== -1 ? modelId.split("/").slice(1).join("/") : modelId;
+        const rawModelHint = hasQuota && item.raw_model && item.raw_model !== modelId && item.raw_model !== bareModelId
+          ? (" · 上游桶 " + item.raw_model)
+          : "";
+        return (
+          '<article class="model-quota-card ' + escapeHtml(levelCls) + '" data-quota-model="' + escapeHtml(modelId) + '">' +
+            '<div class="model-quota-top">' +
+              '<div>' +
+                '<div class="model-quota-name">' + escapeHtml(label) + '</div>' +
+                '<div class="model-quota-id mono">' + escapeHtml(modelId) + escapeHtml(rawModelHint) + '</div>' +
+              '</div>' +
+              roleTag +
+            '</div>' +
+            '<div class="model-quota-pct-row">' +
+              '<span class="muted">当前额度</span>' +
+              '<span class="model-quota-pct mono ' + escapeHtml(levelCls) + '">' + escapeHtml(pctText) + '</span>' +
+            '</div>' +
+            '<progress class="quota-progress ' + escapeHtml(levelCls) + '" value="' + escapeHtml(clampedPct) + '" max="100" aria-label="' + escapeHtml(label + " 已用额度百分比") + '"></progress>' +
+            '<div class="model-quota-meta">' +
+              '<span>重置时间：<strong class="mono">' + escapeHtml(resetText) + '</strong></span>' +
+              '<span class="model-quota-updated">最近更新：' + escapeHtml(updatedText) + '</span>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join("");
+    });
+  }
+
+  async function loadModelQuotas() {
+    try {
+      const payload = await apiRequest(API_ROUTES.MODEL_QUOTAS, { method: "GET" });
+      state.modelQuotas = (payload && Array.isArray(payload.quotas)) ? payload.quotas : [];
+      renderModelQuotas();
+    } catch (err) {
+      const grid = document.getElementById("model-quotas-grid");
+      if (grid && state.modelQuotas.length === 0) {
+        grid.innerHTML = '<div class="empty-state">加载模型额度失败：' + escapeHtml(err.message) + '</div>';
+      }
+    }
+  }
+
+  function openIsolationModal(payload) {
+    const bookId = String(payload.book_id || "");
+    const book = state.books.find(function (b) { return b.book_id === bookId; });
+    const data = payload.data || {};
+    state.isolationBookId = bookId;
+    const chapterNo = Number(payload.chapter || 0);
+    document.getElementById("isolation-modal-book").textContent =
+      "《" + (book ? book.title : bookId) + "》" + (chapterNo > 0 ? "第 " + chapterNo + " 章" : "") +
+      "连续重写仍未通过审校，已熔断停笔。";
+    document.getElementById("isolation-modal-reason").textContent =
+      "原因：" + String(data.error || data.reason || payload.message || "见后台日志");
+    openModal("isolation-modal");
   }
 
   function syncCaptchaAlertsFromBooks() {
@@ -416,6 +591,9 @@
     const isolatedCount = books.filter(function (b) {
       return b.status === "ISOLATED_GATE_FAILURE";
     }).length;
+    const quotaExhaustedCount = books.filter(function (b) {
+      return b.status === "PAUSED_QUOTA_EXHAUSTED";
+    }).length;
     const captchaCount = books.filter(function (b) {
       return b.status === "PAUSED_AUTH_CAPTCHA";
     }).length;
@@ -436,14 +614,17 @@
       kpiLowCard.classList.toggle("is-alert", criticalCushionBooks.length > 0);
     }
     if (kpiPausedIso) {
-      kpiPausedIso.textContent = captchaCount + " / " + isolatedCount;
+      kpiPausedIso.textContent = PRIVATE_STUDIO_MODE ? String(isolatedCount) : (captchaCount + " / " + isolatedCount);
     }
-    const alertTotal = criticalCushionBooks.length + captchaCount + isolatedCount;
+    const alertTotal = PRIVATE_STUDIO_MODE
+      ? (isolatedCount + quotaExhaustedCount)
+      : (criticalCushionBooks.length + captchaCount + isolatedCount + quotaExhaustedCount);
     if (navAlertBadge) {
       navAlertBadge.hidden = alertTotal === 0;
       navAlertBadge.textContent = String(alertTotal);
     }
 
+    syncQuotaAlertsFromBooks();
     renderBooksGrid();
   }
 
@@ -463,7 +644,11 @@
     });
 
     if (filtered.length === 0) {
-      grid.innerHTML = '<div class="empty-state">当前筛选条件下暂无书目。可点击右上角「+ 三源自动立项」全自动开新书。</div>';
+      if (PRIVATE_STUDIO_MODE) {
+        grid.innerHTML = '<div class="empty-state">当前筛选条件下暂无书目。可点击右上角「✚ 新书向导」创建新书。</div>';
+      } else {
+        grid.innerHTML = '<div class="empty-state">当前筛选条件下暂无书目。可点击右上角「+ 三源自动立项」全自动开新书。</div>';
+      }
       return;
     }
 
@@ -477,35 +662,47 @@
       const isBelowTarget = !isCritical && (Boolean(book.low_cushion_alert) || (book.status === "ACTIVE" && stockpiled < target));
       const fillCls = isCritical ? "is-danger" : isBelowTarget ? "is-warn" : "is-safe";
       const statusMeta = BOOK_STATUS_LABELS[book.status] || { text: String(book.status || "未知"), cls: "" };
-      const trackLabel = book.author_level === "lv2_plus" ? "Lv2+ 连载赛马" : "Lv0/1 完本养号";
-      const isPaused = book.status === "PAUSED_AUTH_CAPTCHA" || book.status === "PAUSED_QUOTA_EXHAUSTED" || book.status === "ISOLATED_GATE_FAILURE" || book.status === "PAUSED";
-      const cardCls = "book-card" + (isCritical ? " is-low-cushion" : "") + (book.status === "ISOLATED_GATE_FAILURE" ? " is-isolated" : "");
+      const trackLabel = PRIVATE_STUDIO_MODE
+        ? (book.author_level === "lv2_plus" ? "长篇连载" : "紧凑完本")
+        : (book.author_level === "lv2_plus" ? "Lv2+ 连载赛马" : "Lv0/1 完本养号");
+      const isPaused = book.status === "PAUSED_AUTH_CAPTCHA"
+        || book.status === "PAUSED_QUOTA_EXHAUSTED"
+        || book.status === "PAUSED_MANUAL"
+        || book.status === "ISOLATED_GATE_FAILURE"
+        || book.status === "PAUSED";
+      const cardCls = "book-card"
+        + (!PRIVATE_STUDIO_MODE && isCritical ? " is-low-cushion" : "")
+        + (book.status === "ISOLATED_GATE_FAILURE" ? " is-isolated" : "")
+        + (book.status === "PAUSED_QUOTA_EXHAUSTED" ? " is-quota-exhausted" : "")
+        + (book.status === "PAUSED_MANUAL" || book.status === "PAUSED" ? " is-paused-manual" : "");
 
       return (
         '<article class="' + escapeHtml(cardCls) + '" data-book-id="' + escapeHtml(bookId) + '">' +
           '<div class="book-card-head">' +
             '<div>' +
               '<h3 class="book-title">' + escapeHtml(title) + '</h3>' +
-              '<div class="book-id mono">' + escapeHtml(bookId) + (book.account_id ? " · 马甲 " + escapeHtml(book.account_id) : "") + '</div>' +
+              '<div class="book-id mono">' + escapeHtml(bookId) + (!PRIVATE_STUDIO_MODE && book.account_id ? " · 马甲 " + escapeHtml(book.account_id) : "") + '</div>' +
             '</div>' +
             '<span class="tag ' + escapeHtml(statusMeta.cls) + '">' + escapeHtml(statusMeta.text) + '</span>' +
           '</div>' +
           '<div class="tag-row">' +
             '<span class="tag tag-gold">' + escapeHtml(book.genre_id || "未分类") + '</span>' +
             '<span class="tag tag-cyan">' + escapeHtml(trackLabel) + '</span>' +
-            (isCritical ? '<span class="tag tag-danger">⚠️ 安全垫 &lt;6 抢产</span>' : isBelowTarget ? '<span class="tag tag-gold">安全垫 &lt;' + escapeHtml(target) + ' 补库中</span>' : "") +
+            (PRIVATE_STUDIO_MODE ? "" : (isCritical ? '<span class="tag tag-danger">⚠️ 安全垫 &lt;6 抢产</span>' : isBelowTarget ? '<span class="tag tag-gold">安全垫 &lt;' + escapeHtml(target) + ' 补库中</span>' : "")) +
           '</div>' +
-          '<div class="cushion-wrap">' +
-            '<div class="cushion-head">' +
-              '<span>囤稿安全垫水位</span>' +
-              '<span class="mono">' + escapeHtml(stockpiled) + " / " + escapeHtml(target) + ' 章</span>' +
-            '</div>' +
-            '<div class="cushion-track">' +
-              '<div class="cushion-fill ' + escapeHtml(fillCls) + '" style="width:' + escapeHtml(pct) + '%"></div>' +
-            '</div>' +
-          '</div>' +
+          (PRIVATE_STUDIO_MODE
+            ? ""
+            : ('<div class="cushion-wrap">' +
+                '<div class="cushion-head">' +
+                  '<span>囤稿安全垫水位</span>' +
+                  '<span class="mono">' + escapeHtml(stockpiled) + " / " + escapeHtml(target) + ' 章</span>' +
+                '</div>' +
+                '<div class="cushion-track">' +
+                  '<div class="cushion-fill ' + escapeHtml(fillCls) + '" style="width:' + escapeHtml(pct) + '%"></div>' +
+                '</div>' +
+              '</div>')) +
           '<div class="book-metrics">' +
-            '<div class="metric-cell"><div class="metric-k">已发最高章</div><div class="metric-v mono">第 ' + escapeHtml(book.max_published_chapter || 0) + ' 章</div></div>' +
+            (PRIVATE_STUDIO_MODE ? "" : '<div class="metric-cell"><div class="metric-k">已发最高章</div><div class="metric-v mono">第 ' + escapeHtml(book.max_published_chapter || 0) + ' 章</div></div>') +
             '<div class="metric-cell"><div class="metric-k">总已产章数</div><div class="metric-v mono">' + escapeHtml(book.total_chapters || 0) + ' 章</div></div>' +
             '<div class="metric-cell"><div class="metric-k">日更目标</div><div class="metric-v mono">' + escapeHtml(book.daily_target_chapters || 2) + ' 章/日</div></div>' +
           '</div>' +
@@ -513,12 +710,12 @@
           '<div class="book-actions">' +
             '<button type="button" class="btn btn-xs btn-primary" data-book-action="read" data-book-id="' + escapeHtml(bookId) + '">📖 阅读/锁章</button>' +
             '<button type="button" class="btn btn-xs btn-outline" data-book-action="detail" data-book-id="' + escapeHtml(bookId) + '">🖼 封面/备选名</button>' +
-            '<button type="button" class="btn btn-xs btn-ghost" data-book-action="promote" data-book-id="' + escapeHtml(bookId) + '">⚡ 晋级加更</button>' +
+            (PRIVATE_STUDIO_MODE ? "" : '<button type="button" class="btn btn-xs btn-ghost" data-book-action="promote" data-book-id="' + escapeHtml(bookId) + '">⚡ 晋级加更</button>') +
             '<button type="button" class="btn btn-xs btn-ghost" data-book-action="extend" data-book-id="' + escapeHtml(bookId) + '">🗺 续纲</button>' +
             (isPaused
               ? '<button type="button" class="btn btn-xs btn-outline" data-book-action="resume" data-book-id="' + escapeHtml(bookId) + '">▶ 恢复生产</button>'
               : '<button type="button" class="btn btn-xs btn-ghost" data-book-action="pause" data-book-id="' + escapeHtml(bookId) + '">⏸ 暂停</button>') +
-            '<button type="button" class="btn btn-xs btn-danger" data-book-action="cut" data-book-id="' + escapeHtml(bookId) + '">✂ 切书</button>' +
+            (PRIVATE_STUDIO_MODE ? "" : '<button type="button" class="btn btn-xs btn-danger" data-book-action="cut" data-book-id="' + escapeHtml(bookId) + '">✂ 切书</button>') +
           '</div>' +
         '</article>'
       );
@@ -670,6 +867,250 @@
   }
 
   /* ------------------------------------------------------------------
+   * Reusable Model Switch, Rate-Limit Retry, Restore & Quota Alert Component (Q14 / P1-2 / WB1)
+   * Supports:
+   * - "quota_exhausted": red critical halt banner
+   * - "model_switched": amber rotation notice
+   * - "rate_limit_retry": non-red sky-blue backoff retry notice
+   * - "model_restored": non-red emerald auto-restore notice
+   * ------------------------------------------------------------------ */
+  function normalizeModelQuotaAlertKind(rawKind, fallbackKind) {
+    const val = String(rawKind || "").trim();
+    if (val === MODEL_QUOTA_ALERT_KINDS.MODEL_SWITCHED) {
+      return MODEL_QUOTA_ALERT_KINDS.MODEL_SWITCHED;
+    }
+    if (val === MODEL_QUOTA_ALERT_KINDS.RATE_LIMIT_RETRY) {
+      return MODEL_QUOTA_ALERT_KINDS.RATE_LIMIT_RETRY;
+    }
+    if (val === MODEL_QUOTA_ALERT_KINDS.MODEL_RESTORED) {
+      return MODEL_QUOTA_ALERT_KINDS.MODEL_RESTORED;
+    }
+    if (val === MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED) {
+      return MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED;
+    }
+    return fallbackKind || MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED;
+  }
+
+  function upsertModelQuotaAlert(entry) {
+    if (!entry || typeof entry !== "object") {
+      return;
+    }
+    const kind = normalizeModelQuotaAlertKind(entry.kind, MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED);
+    const bookId = String(entry.book_id || "");
+    const alertId = String(entry.id || (kind + ":" + (bookId || "global")));
+    state.dismissedQuotaAlertIds.delete(alertId);
+    state.modelQuotaAlerts.set(alertId, {
+      id: alertId,
+      kind: kind,
+      book_id: bookId,
+      book_title: String(entry.book_title || ""),
+      model: String(entry.model || entry.from_model || ""),
+      from_model: String(entry.from_model || ""),
+      to_model: String(entry.to_model || ""),
+      retry_attempt: Number(entry.retry_attempt || 0),
+      max_retries: Number(entry.max_retries || 0),
+      wait_seconds: Number(entry.wait_seconds || 0),
+      reason: String(entry.reason || ""),
+      error_type: String(entry.error_type || ""),
+      timestamp: String(entry.timestamp || ""),
+      source: String(entry.source || "event"),
+    });
+    renderModelQuotaAlerts();
+  }
+
+  function dismissModelQuotaAlert(alertId) {
+    if (!alertId) {
+      return;
+    }
+    state.modelQuotaAlerts.delete(alertId);
+    state.dismissedQuotaAlertIds.add(alertId);
+    renderModelQuotaAlerts();
+  }
+
+  async function loadModelSwitches() {
+    try {
+      const payload = await apiRequest(API_ROUTES.MODEL_SWITCHES + "?limit=5", { method: "GET" });
+      const events = (payload && Array.isArray(payload.events)) ? payload.events : [];
+      events.slice(0, 3).forEach(function (ev) {
+        if (!ev || typeof ev !== "object") {
+          return;
+        }
+        const evKind = normalizeModelQuotaAlertKind(
+          ev.event_type,
+          MODEL_QUOTA_ALERT_KINDS.MODEL_SWITCHED
+        );
+        const alertId = evKind + ":" + String(ev.id || "");
+        if (state.dismissedQuotaAlertIds.has(alertId)) {
+          return;
+        }
+        state.modelQuotaAlerts.set(alertId, {
+          id: alertId,
+          kind: evKind,
+          book_id: String(ev.book_id || ""),
+          book_title: String(ev.book_title || ev.book_id || ""),
+          model: String(ev.from_model || ev.to_model || ""),
+          from_model: String(ev.from_model || ""),
+          to_model: String(ev.to_model || ""),
+          retry_attempt: Number(ev.retry_attempt || 0),
+          max_retries: Number(ev.max_retries || 0),
+          wait_seconds: Number(ev.wait_seconds || 0),
+          reason: String(ev.reason || ""),
+          error_type: "",
+          timestamp: String(ev.created_at || ""),
+          source: "db_event",
+        });
+      });
+      renderModelQuotaAlerts();
+    } catch (err) {
+      if (!state.authRequired) {
+        showToast("加载模型切换记录失败：" + err.message, "err");
+      }
+    }
+  }
+
+  function syncQuotaAlertsFromBooks() {
+    const activeQuotaIds = new Set();
+    state.books.forEach(function (book) {
+      if (book.status !== "PAUSED_QUOTA_EXHAUSTED") {
+        return;
+      }
+      const alertId = MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED + ":" + String(book.book_id || "");
+      activeQuotaIds.add(alertId);
+      if (state.dismissedQuotaAlertIds.has(alertId)) {
+        return;
+      }
+      state.modelQuotaAlerts.set(alertId, {
+        id: alertId,
+        kind: MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED,
+        book_id: String(book.book_id || ""),
+        book_title: String(book.title || book.book_id || ""),
+        model: "",
+        from_model: "",
+        to_model: "",
+        retry_attempt: 0,
+        max_retries: 0,
+        wait_seconds: 0,
+        reason: String(book.paused_reason || "全部额度用尽或触发预算熔断，已停机保护"),
+        error_type: "",
+        timestamp: String(book.updated_at || ""),
+        source: "book_status",
+      });
+    });
+    const booksById = new Map();
+    state.books.forEach(function (b) {
+      booksById.set(String(b.book_id || ""), b);
+    });
+    Array.from(state.modelQuotaAlerts.entries()).forEach(function (pair) {
+      const id = pair[0];
+      const item = pair[1];
+      if (item.kind !== MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED) {
+        return;
+      }
+      const matched = item.book_id ? booksById.get(item.book_id) : null;
+      const recovered = Boolean(matched) && matched.status !== "PAUSED_QUOTA_EXHAUSTED";
+      if ((item.source === "book_status" && !activeQuotaIds.has(id)) || recovered) {
+        state.modelQuotaAlerts.delete(id);
+        state.dismissedQuotaAlertIds.delete(id);
+      }
+    });
+    renderModelQuotaAlerts();
+  }
+
+  function renderModelQuotaAlerts() {
+    const region = document.getElementById("model-quota-alert-region");
+    if (!region) {
+      return;
+    }
+    const alerts = Array.from(state.modelQuotaAlerts.values());
+    if (alerts.length === 0) {
+      region.hidden = true;
+      region.innerHTML = "";
+      return;
+    }
+    region.hidden = false;
+    region.innerHTML = alerts.map(function (item) {
+      const isQuotaHalt = item.kind === MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED;
+      const isSwitch = item.kind === MODEL_QUOTA_ALERT_KINDS.MODEL_SWITCHED;
+      const isRateLimit = item.kind === MODEL_QUOTA_ALERT_KINDS.RATE_LIMIT_RETRY;
+      const isRestored = item.kind === MODEL_QUOTA_ALERT_KINDS.MODEL_RESTORED;
+
+      let cls = "model-alert-card is-danger";
+      let ariaRole = "alert";
+      let ariaLive = "assertive";
+      let heading = "🚨 超预算 / 全部额度用尽 · 熔断停机";
+      let modelStep = "";
+      let defaultDetail = "触发超预算或额度熔断，自动写作已停止";
+      let hintText = "严禁悄悄降级：请先前往 CPA 配置页检查额度/预算，处理完成后再点击恢复写作。";
+
+      if (isSwitch) {
+        cls = "model-alert-card is-warn";
+        ariaRole = "status";
+        ariaLive = "polite";
+        heading = "🔄 写作模型已切换";
+        if (item.from_model || item.to_model) {
+          modelStep = '<span class="tag tag-gold">从 ' + escapeHtml(item.from_model || "原模型") + ' 切到 ' + escapeHtml(item.to_model || "目标模型") + '</span>';
+        }
+        defaultDetail = "已按白名单顺序切换写作模型";
+        hintText = "已记录本次切换原因与对应章节所用模型，可继续观察写作进度。";
+      } else if (isRateLimit) {
+        cls = "model-alert-card is-info";
+        ariaRole = "status";
+        ariaLive = "polite";
+        const modelName = item.model || item.from_model || "当前模型";
+        const attemptNo = Math.max(1, Number(item.retry_attempt || 1));
+        const maxRetries = Math.max(attemptNo, Number(item.max_retries || 3));
+        const waitSec = Number(item.wait_seconds || 0);
+        heading = "⏳ " + modelName + " 被限流，第 " + attemptNo + " 次等待重试";
+        const waitPart = waitSec > 0 ? (" · 退避等待 " + waitSec + " 秒") : "";
+        modelStep = '<span class="tag tag-cyan">第 ' + escapeHtml(attemptNo) + '/' + escapeHtml(maxRetries) + ' 次重试' + escapeHtml(waitPart) + '</span>';
+        defaultDetail = modelName + " 触发 HTTP 429 限流，正在同模型退避重试";
+        hintText = "当前未切换模型：同模型连续 " + maxRetries + " 次仍被限流后，才会判定额度用尽并轮换下一白名单模型。";
+      } else if (isRestored) {
+        cls = "model-alert-card is-ok";
+        ariaRole = "status";
+        ariaLive = "polite";
+        const targetModel = item.to_model || "首选模型";
+        heading = "✅ 已切回 " + targetModel;
+        if (item.from_model || item.to_model) {
+          modelStep = '<span class="tag tag-emerald">从 ' + escapeHtml(item.from_model || "备选模型") + ' 切回 ' + escapeHtml(targetModel) + '</span>';
+        }
+        defaultDetail = targetModel + " 冷却期已过，已自动切回";
+        hintText = "前序高优先级模型冷却期已结束，新章节已恢复优先使用该模型写作。";
+      }
+
+      const bookLabel = item.book_title || item.book_id;
+      const detailParts = [];
+      if (bookLabel) {
+        detailParts.push("书目：" + bookLabel);
+      }
+      if (item.reason) {
+        detailParts.push("原因：" + item.reason);
+      }
+      const detailText = detailParts.join(" · ") || defaultDetail;
+      const resumeBtn = (isQuotaHalt && item.book_id)
+        ? ('<button type="button" class="btn btn-sm btn-primary" data-alert-action="resume-book" data-book-id="' + escapeHtml(item.book_id) + '" data-alert-id="' + escapeHtml(item.id) + '">▶ 恢复写作</button>')
+        : "";
+      return (
+        '<div class="' + escapeHtml(cls) + '" role="' + escapeHtml(ariaRole) + '" aria-live="' + escapeHtml(ariaLive) + '" data-alert-kind="' + escapeHtml(item.kind) + '" data-alert-id="' + escapeHtml(item.id) + '">' +
+          '<div class="model-alert-main">' +
+            '<div class="model-alert-title">' +
+              '<span>' + escapeHtml(heading) + '</span>' +
+              modelStep +
+            '</div>' +
+            '<div class="model-alert-detail">' + escapeHtml(detailText) + '</div>' +
+            '<div class="model-alert-hint">' + escapeHtml(hintText) + '</div>' +
+          '</div>' +
+          '<div class="model-alert-actions">' +
+            '<button type="button" class="btn btn-sm btn-outline" data-alert-action="goto-cpa">前往 CPA 配置</button>' +
+            resumeBtn +
+            '<button type="button" class="btn btn-sm btn-ghost" data-alert-action="dismiss" data-alert-id="' + escapeHtml(item.id) + '">' + escapeHtml(isQuotaHalt ? "暂时收起" : "知道了") + '</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }).join("");
+  }
+
+  /* ------------------------------------------------------------------
    * Captcha Banner & Companion Resume
    * ------------------------------------------------------------------ */
   function renderCaptchaBanner() {
@@ -678,6 +1119,14 @@
     const actionsEl = document.getElementById("captcha-banner-actions");
     const thumbEl = document.getElementById("captcha-banner-thumb");
     if (!banner || !detailsEl || !actionsEl || !thumbEl) {
+      return;
+    }
+    if (PRIVATE_STUDIO_MODE) {
+      banner.hidden = true;
+      detailsEl.innerHTML = "";
+      actionsEl.innerHTML = "";
+      thumbEl.innerHTML = "";
+      thumbEl.hidden = true;
       return;
     }
     const alerts = Array.from(state.captchaAlerts.values());
@@ -1056,6 +1505,7 @@
     await Promise.all([
       loadCpaAuthFiles(),
       loadCpaUsage(),
+      loadModelQuotas(),
       loadCpaModelsAndBindings(),
     ]);
   }
@@ -1583,11 +2033,14 @@
   };
   SSE_HANDLERS[SSE_EVENTS.CHAPTER_STOCKPILED] = function (payload) {
     loadBooks();
+    loadProductionKpi();
+    loadModelQuotas();
     return { level: "pass", title: "章节囤稿入库", detail: payload.message || ("第 " + (payload.chapter || 0) + " 章已入库") };
   };
   SSE_HANDLERS[SSE_EVENTS.BOOK_ISOLATED] = function (payload) {
     loadBooks();
-    return { level: "fail", title: "单书故障隔离", detail: payload.message || "重写超限已隔离，不影响矩阵其余书目" };
+    openIsolationModal(payload);
+    return { level: "fail", title: "单书故障隔离", detail: payload.message || "重写超限已隔离，其它书目不受影响" };
   };
   SSE_HANDLERS[SSE_EVENTS.SAFETY_CUSHION_ALERT] = function (payload) {
     loadBooks();
@@ -1628,7 +2081,108 @@
     return { level: "warn", title: "赛马进化决策", detail: payload.message || JSON.stringify(payload.data || {}) };
   };
   SSE_HANDLERS[SSE_EVENTS.CPA_QUOTA_ALERT] = function (payload) {
-    return { level: "fail", title: "CPA 额度 / 429 告警", detail: payload.message || "同档凭据冷却或额度触顶" };
+    const d = payload.data || {};
+    const kind = normalizeModelQuotaAlertKind(
+      d.kind || d.event_type,
+      MODEL_QUOTA_ALERT_KINDS.QUOTA_EXHAUSTED
+    );
+    const matchedBook = state.books.find(function (b) {
+      return b.book_id === payload.book_id;
+    });
+    const alertId = d.event_id ? (kind + ":" + String(d.event_id)) : "";
+    upsertModelQuotaAlert({
+      id: alertId,
+      kind: kind,
+      book_id: payload.book_id || "",
+      book_title: matchedBook ? matchedBook.title : (d.book_title || payload.book_id || ""),
+      model: d.model || d.from_model || "",
+      from_model: d.from_model || "",
+      to_model: d.to_model || "",
+      retry_attempt: Number(d.retry_attempt || 0),
+      max_retries: Number(d.max_retries || 0),
+      wait_seconds: Number(d.wait_seconds || 0),
+      reason: d.reason || payload.message || "同档凭据冷却或额度触顶",
+      error_type: d.error_type || "",
+      timestamp: payload.timestamp || "",
+      source: "sse",
+    });
+    loadBooks();
+    loadModelQuotas();
+    if (kind === MODEL_QUOTA_ALERT_KINDS.RATE_LIMIT_RETRY) {
+      const m = d.model || d.from_model || "当前模型";
+      const n = Math.max(1, Number(d.retry_attempt || 1));
+      return {
+        level: "info",
+        title: m + " 被限流，第 " + n + " 次等待重试",
+        detail: payload.message || (d.reason || "HTTP 429 限流，同模型退避重试"),
+      };
+    }
+    if (kind === MODEL_QUOTA_ALERT_KINDS.MODEL_RESTORED) {
+      const target = d.to_model || "首选模型";
+      return {
+        level: "pass",
+        title: "已切回 " + target,
+        detail: (d.from_model ? (d.from_model + " → " + target + " · ") : "") + (d.reason || payload.message || "冷却期已过，已自动切回"),
+      };
+    }
+    if (kind === MODEL_QUOTA_ALERT_KINDS.MODEL_SWITCHED) {
+      return {
+        level: "warn",
+        title: "写作模型已切换",
+        detail: (d.from_model && d.to_model ? (d.from_model + " → " + d.to_model + " · ") : "") + (d.reason || payload.message || "白名单模型轮换"),
+      };
+    }
+    return { level: "fail", title: "超预算 / 额度熔断告警", detail: payload.message || "同档凭据冷却或额度触顶，已停机保护" };
+  };
+  SSE_HANDLERS[SSE_EVENTS.PIPELINE_STAGE] = function (payload) {
+    const d = payload.data || {};
+    const stage = String(d.stage || "stage");
+    const status = String(d.status || "");
+    const lvl = status === "done" ? "pass" : (status === "failed" ? "fail" : (status === "rewriting" ? "warn" : "info"));
+    return {
+      level: lvl,
+      title: "流水线阶段 · " + stage + (status ? " (" + status + ")" : ""),
+      detail: d.detail || payload.message || "",
+    };
+  };
+  SSE_HANDLERS[SSE_EVENTS.PIPELINE_TOKEN_USAGE] = function (payload) {
+    const d = payload.data || {};
+    return {
+      level: "info",
+      title: "模型真实 Token 用量",
+      detail: (d.model || "") + " · prompt=" + (d.prompt_tokens || 0) + " comp=" + (d.completion_tokens || 0) + " reason=" + (d.reasoning_tokens || 0) + " total=" + (d.total_tokens || 0),
+    };
+  };
+  SSE_HANDLERS[SSE_EVENTS.PIPELINE_GATE_REPORT] = function (payload) {
+    const d = payload.data || {};
+    const passed = Boolean(d.passed);
+    return {
+      level: passed ? "pass" : "fail",
+      title: passed ? "门禁逐条质检通过" : "门禁逐条质检拦截",
+      detail: "字数 " + (d.char_count || 0) + " · 尝试 " + (d.attempt || 0) + "/" + (d.max_attempts || 0),
+    };
+  };
+  SSE_HANDLERS[SSE_EVENTS.PIPELINE_MODEL_EVENT] = function (payload) {
+    const d = payload.data || {};
+    const kind = String(d.kind || "");
+    if (kind === "quota_updated") {
+      loadModelQuotas();
+    }
+    return {
+      level: kind === "quota_exhausted" ? "fail" : (kind === "model_restored" ? "pass" : "warn"),
+      title: "模型事件 · " + (kind || "update"),
+      detail: d.reason || payload.message || "",
+    };
+  };
+  SSE_HANDLERS[SSE_EVENTS.PIPELINE_CHAPTER_LOCKED] = function (payload) {
+    const d = payload.data || {};
+    loadBooks();
+    loadProductionKpi();
+    return {
+      level: "pass",
+      title: "章节哈希锁章完成",
+      detail: "第 " + (payload.chapter || d.chapter || 0) + " 章 · sha256:" + (d.sha256_prefix || "") + " · " + (d.char_count || 0) + " 字",
+    };
   };
 
   function dispatchSseFrame(eventName, rawData) {
@@ -1843,6 +2397,7 @@
           '<div class="chapter-item-sub">' +
             '<span class="tag ' + escapeHtml(stMeta.cls) + '">' + escapeHtml(stMeta.text) + '</span>' +
             '<span class="mono">' + escapeHtml(ch.char_count || 0) + ' 字</span>' +
+            (ch.model ? '<span class="tag tag-model" data-chapter-model="' + escapeHtml(ch.model) + '">模型：' + escapeHtml(ch.model) + '</span>' : "") +
           '</div>' +
         '</button>'
       );
@@ -1874,9 +2429,11 @@
         titleEl.textContent = "第 " + targetChapter + " 章 · " + ((detail && detail.public_title) || "未命名");
       }
       if (metaEl) {
+        const chapterModel = String((detail && detail.model) || "").trim();
         metaEl.innerHTML =
           '<span>状态：<strong>' + escapeHtml((detail && detail.status) || "-") + '</strong></span>' +
           '<span>字数：<strong class="mono">' + escapeHtml((detail && detail.char_count) || 0) + '</strong></span>' +
+          '<span>模型：<strong class="mono chapter-model-value" id="reader-chapter-model">' + escapeHtml(chapterModel || "未记录") + '</strong></span>' +
           (detail && detail.sha256 ? '<span class="mono">SHA256: ' + escapeHtml(String(detail.sha256).slice(0, 12)) + '…</span>' : "") +
           (locked ? '<span class="tag tag-gold">🔒 已锁章保护</span>' : '<span class="tag">🔓 未锁定</span>');
       }
@@ -2066,13 +2623,45 @@
       });
     }
 
+    const alertRegion = document.getElementById("model-quota-alert-region");
+    if (alertRegion) {
+      alertRegion.addEventListener("click", async function (evt) {
+        const btn = evt.target.closest("[data-alert-action]");
+        if (!btn) {
+          return;
+        }
+        const action = btn.getAttribute("data-alert-action");
+        const alertId = btn.getAttribute("data-alert-id") || "";
+        const bookId = btn.getAttribute("data-book-id") || "";
+        if (action === "goto-cpa") {
+          switchView("cpa");
+        } else if (action === "dismiss") {
+          dismissModelQuotaAlert(alertId);
+        } else if (action === "resume-book" && bookId) {
+          await handleBookAction("resume", bookId);
+          if (alertId) {
+            state.modelQuotaAlerts.delete(alertId);
+            state.dismissedQuotaAlertIds.delete(alertId);
+            renderModelQuotaAlerts();
+          }
+        }
+      });
+    }
+
     const btnRefreshAll = document.getElementById("btn-refresh-all");
     if (btnRefreshAll) {
       btnRefreshAll.addEventListener("click", refreshAll);
     }
     const btnOverviewRefresh = document.getElementById("btn-overview-refresh");
     if (btnOverviewRefresh) {
-      btnOverviewRefresh.addEventListener("click", loadBooks);
+      btnOverviewRefresh.addEventListener("click", function () {
+        loadBooks();
+        loadModelQuotas();
+      });
+    }
+    const btnRefreshModelQuotas = document.getElementById("btn-refresh-model-quotas");
+    if (btnRefreshModelQuotas) {
+      btnRefreshModelQuotas.addEventListener("click", loadModelQuotas);
     }
     const btnGotoCreate = document.getElementById("btn-goto-create");
     if (btnGotoCreate) {
@@ -2333,14 +2922,49 @@
     }
     await loadBooks();
     if (!state.authRequired) {
+      loadModelSwitches();
+      loadModelQuotas();
       loadCpaUsage();
+      loadProductionKpi();
+      const isolated = state.books.find(function (b) { return b.status === "ISOLATED_GATE_FAILURE"; });
+      if (isolated) {
+        openIsolationModal({
+          book_id: isolated.book_id,
+          chapter: 0,
+          message: isolated.paused_reason || "",
+          data: {},
+        });
+      }
     }
+  }
+
+  function bindIsolationModal() {
+    document.getElementById("btn-isolation-later").addEventListener("click", function () {
+      closeModal("isolation-modal");
+      showToast("已保持停笔：" + state.isolationBookId, "ok");
+    });
+    document.getElementById("btn-isolation-resume").addEventListener("click", async function () {
+      const bookId = state.isolationBookId;
+      try {
+        await apiRequest(formatApiRoute(API_ROUTES.BOOK_RESUME, { book_id: bookId }), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ book_id: bookId }),
+        });
+        closeModal("isolation-modal");
+        showToast("已恢复写作：" + bookId, "ok");
+        await loadBooks();
+      } catch (err) {
+        showToast("恢复失败：" + err.message, "err");
+      }
+    });
   }
 
   async function init() {
     updateAuthUi();
     updateSseStatusUi();
     bindEvents();
+    bindIsolationModal();
     const health = await loadHealth();
     const authRequired = !health || health.admin_auth_required !== false;
     if (!state.authToken && authRequired) {

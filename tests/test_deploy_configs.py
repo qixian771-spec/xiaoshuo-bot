@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -15,21 +16,31 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_DIR = REPO_ROOT / "deploy"
 
 CPA_CONFIG = DEPLOY_DIR / "cpa.config.example.yaml"
+CPA_WORKBUDDY_CONFIG = DEPLOY_DIR / "cpa.workbuddy.config.example.yaml"
 CPA_SERVICE = DEPLOY_DIR / "cpa.service"
+CPA_WORKBUDDY_SERVICE = DEPLOY_DIR / "cpa-workbuddy.service"
 BOT_SERVICE = DEPLOY_DIR / "xiaoshuo-bot.service"
 CADDYFILE = DEPLOY_DIR / "Caddyfile.example"
+NGINX_SITE_CONF = DEPLOY_DIR / "nginx-baogongtou.vip.conf"
 ENV_EXAMPLE = DEPLOY_DIR / "env.example"
 DEPLOY_SCRIPT = DEPLOY_DIR / "deploy_remote.sh"
+INSTALL_CPA_WORKBUDDY_SCRIPT = DEPLOY_DIR / "install_cpa_workbuddy.sh"
 TUNNEL_SCRIPT = DEPLOY_DIR / "ssh_cpa_tunnel.ps1"
+WORKBUDDY_LOGIN_GUIDE = DEPLOY_DIR / "WORKBUDDY_LOGIN_GUIDE.md"
 
 ALL_DEPLOY_FILES = (
     CPA_CONFIG,
+    CPA_WORKBUDDY_CONFIG,
     CPA_SERVICE,
+    CPA_WORKBUDDY_SERVICE,
     BOT_SERVICE,
     CADDYFILE,
+    NGINX_SITE_CONF,
     ENV_EXAMPLE,
     DEPLOY_SCRIPT,
+    INSTALL_CPA_WORKBUDDY_SCRIPT,
     TUNNEL_SCRIPT,
+    WORKBUDDY_LOGIN_GUIDE,
 )
 
 _REAL_SECRET_PATTERNS = (
@@ -39,6 +50,36 @@ _REAL_SECRET_PATTERNS = (
     re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{25,}\b"),
 )
 _CONCRETE_43_IP_RE = re.compile(r"\b43\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
+_IPV4_CANDIDATE_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_RFC5737_DOC_NETS = (
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+)
+
+
+def _find_concrete_public_ipv4s(text: str) -> list[str]:
+    """Return any concrete public IPv4 addresses (excluding loopback, RFC1918, link-local, RFC5737 doc nets)."""
+    found: list[str] = []
+    for match in _IPV4_CANDIDATE_RE.finditer(text):
+        raw = match.group(0)
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            continue
+        if (
+            addr.is_loopback
+            or addr.is_unspecified
+            or addr.is_private
+            or addr.is_reserved
+            or addr.is_link_local
+            or addr.is_multicast
+        ):
+            continue
+        if any(addr in net for net in _RFC5737_DOC_NETS):
+            continue
+        found.append(raw)
+    return found
 
 
 def _find_working_bash() -> str | None:
@@ -183,12 +224,6 @@ class TestDeployConfigs(unittest.TestCase):
         self.assertIn('Strict-Transport-Security "max-age=31536000"', active)
         self.assertIn("Content-Security-Policy", active)
         self.assertIn("frame-ancestors 'none'", active)
-        # deploy script must substitute XIAOSHUO_DOMAIN before caddy validate
-        script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-        subst_idx = script.find("XIAOSHUO_DOMAIN}/${xiaoshuo_domain}/g")
-        validate_idx = script.find('caddy validate --config "${stage_dir}/${caddy_name}"')
-        self.assertNotEqual(subst_idx, -1)
-        self.assertLess(subst_idx, validate_idx)
         env_text = ENV_EXAMPLE.read_text(encoding="utf-8")
         self.assertIn("XIAOSHUO_DOMAIN=__REPLACE_WITH_", env_text)
 
@@ -275,17 +310,79 @@ class TestDeployConfigs(unittest.TestCase):
         self.assertIn("(3, 10)", text)
         self.assertIn("df -Pk", text)
 
-        # Caddyfile must be validated from staging BEFORE overwriting /etc/caddy/Caddyfile
-        validate_idx = text.find('caddy validate --config "${stage_dir}/${caddy_name}"')
-        install_caddy_idx = text.find('install -m 0644 -o root -g root "${stage_dir}/${caddy_name}" /etc/caddy/Caddyfile')
-        self.assertNotEqual(validate_idx, -1, "Missing pre-install caddy validate on staged Caddyfile")
-        self.assertNotEqual(install_caddy_idx, -1, "Missing /etc/caddy/Caddyfile install command")
-        self.assertLess(validate_idx, install_caddy_idx, "caddy validate must run BEFORE overwriting /etc/caddy/Caddyfile")
-
         # Required fixtures synced to stage
         for fixture_rel in ("deploy", "projects/baiwu_dukou", "pyproject.toml", ".gitignore", "src"):
             self.assertIn(fixture_rel, text, f"deploy_remote.sh must stage {fixture_rel}")
             self.assertTrue((REPO_ROOT / fixture_rel).exists(), f"Missing repo fixture {fixture_rel}")
+
+    @staticmethod
+    def _validate_deploy_remote_safety(script_text: str) -> list[str]:
+        """Return list of safety violations if deploy_remote.sh touches cpa.service, Caddy, trojan, nginx, or port 443."""
+        active_lines = [
+            ln for ln in script_text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        active = "\n".join(active_lines)
+        violations: list[str] = []
+        forbidden_patterns = (
+            (r"\bcpa\.service\b", "must not reference or touch cpa.service"),
+            (r"cpa-workbuddy\.service", "must not touch cpa-workbuddy.service"),
+            (r"/etc/systemd/system/", "must not overwrite systemd unit files"),
+            (r"\bcaddy\b", "must not install, validate, enable, or restart Caddy"),
+            (r"Caddyfile", "must not install or touch Caddyfile"),
+            (r"\b443\b", "must not touch or bind port 443 (reserved for trojan)"),
+            (r"\btrojan\b", "must not touch trojan"),
+            (r"\bnginx\b", "must not touch nginx"),
+            (r"(?:install|cp|mv|tee|sed\s+-i|chmod|chown)\b[^\n]*/opt/cli-proxy-api/config\.yaml", "must not modify CPA config.yaml"),
+        )
+        for pat, desc in forbidden_patterns:
+            if re.search(pat, active, re.IGNORECASE):
+                violations.append(f"Forbidden pattern {pat!r}: {desc}")
+        required_snippets = (
+            "/root/backup-",
+            "cp -a /opt/xiaoshuo-bot/data",
+            "cp -a /etc/xiaoshuo-bot",
+            "previous_release.txt",
+            "previous_wheel.txt",
+            "/opt/xiaoshuo-bot/.venv/bin/pip install --force-reinstall --no-deps",
+            "systemctl restart xiaoshuo-bot.service",
+            "systemctl is-active --quiet xiaoshuo-bot.service",
+            "rollback_previous_wheel",
+        )
+        for req in required_snippets:
+            if req not in active:
+                violations.append(f"Missing required release-method step: {req!r}")
+        return violations
+
+    def test_task3_deploy_remote_sh_matches_wheel_release_method_and_never_touches_cpa_or_443(self) -> None:
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(self._validate_deploy_remote_safety(text), [])
+
+        # Backup must occur BEFORE wheel installation and service restart (non-comment execution order)
+        active = "\n".join(
+            ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+        )
+        backup_idx = active.find("cp -a /opt/xiaoshuo-bot/data")
+        install_idx = active.find('/opt/xiaoshuo-bot/.venv/bin/pip install --force-reinstall --no-deps "${stage_dir}/${wheel_name}"')
+        restart_idx = active.find("echo \"[6/7]")
+        self.assertNotEqual(backup_idx, -1)
+        self.assertNotEqual(install_idx, -1)
+        self.assertNotEqual(restart_idx, -1)
+        self.assertLess(backup_idx, install_idx)
+        self.assertLess(install_idx, restart_idx)
+
+        # Negative tamper tests: mutating the script to touch cpa.service, Caddy, or port 443 MUST fail
+        tamper_cases = (
+            ("overwrite_cpa_unit", "\ninstall -m 0644 cpa.service /etc/systemd/system/cpa.service\n"),
+            ("restart_cpa_service", "\nsystemctl restart cpa.service\n"),
+            ("install_caddy", "\ncaddy validate --config /etc/caddy/Caddyfile\n"),
+            ("touch_port_443", "\nss -tlnp | grep :443\n"),
+            ("touch_trojan", "\nsystemctl restart trojan\n"),
+            ("touch_nginx", "\nnginx -t\n"),
+        )
+        for name, injected in tamper_cases:
+            with self.subTest(tamper=name):
+                errs = self._validate_deploy_remote_safety(text + injected)
+                self.assertTrue(errs, f"Tamper mutation {name!r} should have been caught")
 
     def test_deploy_remote_sh_cloud_test_list_matches_repo_tests(self) -> None:
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -431,6 +528,56 @@ class TestDeployConfigs(unittest.TestCase):
                 _CONCRETE_43_IP_RE.search(text),
                 f"Detected concrete 43.x.x.x IP address in {path}; must use parameters/placeholders only",
             )
+
+    def test_p1_4_every_deploy_file_is_scanned_and_zero_public_ipv4_in_repo(self) -> None:
+        # 1. Every file inside deploy/ must be registered in ALL_DEPLOY_FILES so none escapes scanning
+        actual_deploy_files = {p for p in DEPLOY_DIR.iterdir() if p.is_file()}
+        self.assertEqual(
+            actual_deploy_files,
+            set(ALL_DEPLOY_FILES),
+            f"Unregistered files in deploy/: {sorted(p.name for p in actual_deploy_files - set(ALL_DEPLOY_FILES))}",
+        )
+        # 2. nginx site config must use placeholder instead of real server IP
+        nginx_text = NGINX_SITE_CONF.read_text(encoding="utf-8")
+        self.assertIn("__REPLACE_WITH_SERVER_IP__", nginx_text)
+        self.assertEqual(_find_concrete_public_ipv4s(nginx_text), [])
+
+        # 3. Scan deploy/, src/, scripts/ (plus top-level configs) for any leaked public IPv4
+        scan_roots = (DEPLOY_DIR, REPO_ROOT / "src", REPO_ROOT / "scripts")
+        leaks: list[str] = []
+        for root in scan_roots:
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts:
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                hits = _find_concrete_public_ipv4s(text)
+                if hits:
+                    leaks.append(f"{path.relative_to(REPO_ROOT)}: {hits}")
+        self.assertEqual(leaks, [], f"Detected concrete public IPv4 addresses in repository: {leaks}")
+
+    def test_p1_4_public_ip_scanner_catches_concrete_ips_and_allows_safe_addresses(self) -> None:
+        # Concrete public IPs must be caught (constructed without hardcoding any real server IP)
+        sample_public = ".".join(("43", "131", "0", "1"))
+        sample_dns = ".".join(("8", "8", "4", "4"))
+        self.assertEqual(
+            _find_concrete_public_ipv4s(f"server_name example.com {sample_public};"),
+            [sample_public],
+        )
+        self.assertEqual(
+            _find_concrete_public_ipv4s(f"upstream={sample_dns}"),
+            [sample_dns],
+        )
+        # Loopback, private RFC1918, RFC5737 doc nets, and placeholders must pass cleanly
+        safe_text = (
+            "127.0.0.1 0.0.0.0 10.0.0.5 192.168.1.10 172.16.0.9 "
+            "192.0.2.1 198.51.100.2 203.0.113.3 __REPLACE_WITH_SERVER_IP__"
+        )
+        self.assertEqual(_find_concrete_public_ipv4s(safe_text), [])
 
 
 if __name__ == "__main__":

@@ -199,7 +199,9 @@ class TestPromptCompilerV2(unittest.TestCase):
         )
         rules_state = WorldStateManager(rules_project)
         rules_compiler = PromptCompiler(rules_project)
-        sys_p, usr_p = rules_compiler.compile_scene_prompt(rules_project.scenes[0], rules_state)
+        sys_p, usr_p = rules_compiler.compile_scene_prompt(
+            rules_project.scenes[0], rules_state, recent_chapter_texts=()
+        )
 
         self.assertIn("第一人称限知视角", sys_p)
         self.assertIn("唯一视点人物：陈牧", sys_p)
@@ -217,7 +219,11 @@ class TestPromptCompilerV2(unittest.TestCase):
             contract_track="serial_20k",
         ).scan("今天天气晴朗，风和日丽。", chapter=1)
         _, rewrite_usr = rules_compiler.compile_rewrite_prompt(
-            rules_project.scenes[0], rules_state, "今天天气晴朗，风和日丽。", fake_report
+            rules_project.scenes[0],
+            rules_state,
+            "今天天气晴朗，风和日丽。",
+            fake_report,
+            recent_chapter_texts=(),
         )
         self.assertIn("受控系统标签【", rewrite_usr)
         self.assertNotIn("严禁前置空格、章节标题或【...】面板", rewrite_usr)
@@ -226,7 +232,9 @@ class TestPromptCompilerV2(unittest.TestCase):
         legacy_project = load_project(ROOT / "projects" / "baiwu_dukou")
         legacy_state = WorldStateManager(legacy_project)
         legacy_compiler = PromptCompiler(legacy_project)
-        leg_sys, leg_usr = legacy_compiler.compile_scene_prompt(legacy_project.scenes[0], legacy_state)
+        leg_sys, leg_usr = legacy_compiler.compile_scene_prompt(
+            legacy_project.scenes[0], legacy_state, recent_chapter_texts=()
+        )
 
         self.assertIn("唯一视点人物：林晚", leg_sys)
         self.assertIn("严禁叙述段出现第一人称“我”", leg_sys)
@@ -234,7 +242,11 @@ class TestPromptCompilerV2(unittest.TestCase):
         self.assertNotIn("竖屏短段呼吸排版", leg_sys)
 
         _, leg_rewrite_usr = legacy_compiler.compile_rewrite_prompt(
-            legacy_project.scenes[0], legacy_state, "测试草稿", fake_report
+            legacy_project.scenes[0],
+            legacy_state,
+            "测试草稿",
+            fake_report,
+            recent_chapter_texts=(),
         )
         self.assertIn("严禁前置空格、章节标题或【...】面板", leg_rewrite_usr)
 
@@ -264,6 +276,7 @@ class TestPromptCompilerV2(unittest.TestCase):
             pyramid.record_chapter(
                 ch,
                 f"第{ch}章，陈牧在海城推进收购计划。\n他收好加密公文包，记下关键时间戳。",
+                virtual_day=ch + 1,
                 title=f"第{ch}章测试",
                 character_ids=["chen_mu", "lin_wei"] if ch == 1 else ["chen_mu"],
                 asset_ids=["briefcase"],
@@ -273,7 +286,10 @@ class TestPromptCompilerV2(unittest.TestCase):
 
         compiler = PromptCompiler(project)
         _, usr_prompt = compiler.compile_scene_prompt(
-            project.scenes[1], state, memory_pyramid=pyramid
+            project.scenes[1],
+            state,
+            memory_pyramid=pyramid,
+            recent_chapter_texts=("第1章正文。",),
         )
 
         # 5D state assertions
@@ -306,7 +322,7 @@ class TestPromptCompilerV2(unittest.TestCase):
         state = WorldStateManager(project)
         compiler = PromptCompiler(project)
         with self.assertRaises(UnknownGenreError):
-            compiler.compile_scene_prompt(project.scenes[0], state)
+            compiler.compile_scene_prompt(project.scenes[0], state, recent_chapter_texts=())
 
 
 class TestTomatoCriticPolisher(unittest.TestCase):
@@ -537,6 +553,79 @@ class TestTomatoCriticPolisher(unittest.TestCase):
             cp.surgical_polish(draft, eval_stub, chapter=1)
         self.assertIsNotNone(ctx.exception.report)
         self.assertFalse(ctx.exception.report.passed)
+
+    def test_surgical_polish_prompt_preserves_foreshadow_keywords_and_length_bounds(self) -> None:
+        from xiaoshuo_bot.models import ForeshadowItem
+
+        draft = (
+            "雨点砸在玻璃柜上。\n\n"
+            "潘怀安拨动摆轮，秒针不动，游丝仍紧。\n\n"
+            "冯念慈把两百块押金压在柜台上。"
+        )
+        fs_plant = ForeshadowItem(
+            id="FS-02",
+            title="被按住的秒针",
+            plant_chapter=1,
+            due_chapter=20,
+            plant_instruction="写清秒针不动且游丝仍紧",
+            payoff_instruction="比对撬痕",
+            plant_keywords=["秒针不动", "游丝仍紧", "轴心撬痕"],
+            payoff_keywords=["折断的表冠轴"],
+        )
+        captured: List[LLMRequest] = []
+
+        def _good_polish(req: LLMRequest) -> str:
+            captured.append(req)
+            return json.dumps(
+                {"replacements": {"1": "潘怀安捏住镊子轻拨摆轮，秒针不动，游丝仍紧。"}},
+                ensure_ascii=False,
+            )
+
+        checker = AITicChecker(
+            pov_mode="third_limited",
+            panel_policy="forbid",
+            contract_track="complete_150k",
+        )
+        cp = TomatoCriticPolisher(polisher_provider=_StubProvider(_good_polish), checker=checker)
+        scene = SceneOutline(
+            chapter=1,
+            scene_id="ch0001_scene",
+            internal_title="雨夜开盖",
+            pov_character="mc",
+            active_characters=["mc"],
+            active_assets=[],
+            style_profile_ids=[],
+            location_time="雨夜",
+            events=["开盖验表"],
+            stop_condition="停在刻痕",
+            min_chars=20,
+            max_chars=500,
+        )
+        res = cp.surgical_polish(
+            draft,
+            [1],
+            scene=scene,
+            plant_foreshadows=[fs_plant],
+            chapter=1,
+        )
+        self.assertTrue(res.scan_report.passed)
+        self.assertEqual(len(captured), 1)
+        self.assertGreaterEqual(captured[0].max_tokens, 6000)
+        self.assertIn("必保伏笔原词：秒针不动、游丝仍紧", captured[0].user_prompt)
+        self.assertIn("20～500 字", captured[0].user_prompt)
+
+        # If polisher still paraphrases away mandatory foreshadow cues, gate must STILL reject it
+        bad_cp = TomatoCriticPolisher(
+            polisher_provider=_StubProvider(
+                lambda _: json.dumps(
+                    {"replacements": {"1": "潘怀安轻拨摆轮，秒针仍未走动，游丝绷着。"}},
+                    ensure_ascii=False,
+                )
+            ),
+            checker=checker,
+        )
+        with self.assertRaises(SurgicalPolishGateError):
+            bad_cp.surgical_polish(draft, [1], scene=scene, plant_foreshadows=[fs_plant], chapter=1)
 
     def test_generate_author_note_length_and_anti_diversion_guards(self) -> None:
         sample_chapter = "陈牧挂断内线电话，把加密底稿投上了集团大屏，全楼骤然响起急促的电梯警报。"

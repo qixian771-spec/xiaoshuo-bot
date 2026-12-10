@@ -30,6 +30,11 @@ from ..contracts import (
     SSE_COMPANION_CAPTCHA,
     SSE_COMPANION_RESUMED,
     SSE_CPA_QUOTA_ALERT,
+    SSE_PIPELINE_CHAPTER_LOCKED,
+    SSE_PIPELINE_GATE_REPORT,
+    SSE_PIPELINE_MODEL_EVENT,
+    SSE_PIPELINE_STAGE,
+    SSE_PIPELINE_TOKEN_USAGE,
     SSE_RACING_DECISION,
     SSE_SAFETY_CUSHION_ALERT,
 )
@@ -42,10 +47,26 @@ from ..llm.base import (
     BudgetCircuitBreakerError,
     LLMConfigurationError,
     LLMProvider,
+    LLMRequestError,
+    LLMStreamTruncatedError,
     QuotaExhaustedError,
 )
 from ..llm.cpa_manager import CPAManagementClient
 from ..llm.router import RoleEndpointConfig, RoleModelRouter, VALID_ROLES
+from ..llm.workbuddy_policy import (
+    ModelQuotaSnapshot,
+    ModelSwitchEvent,
+    ModelUsageEvent,
+    RateLimitRetryEvent,
+    WORKBUDDY_MANUAL_ONLY_SLOTS,
+    WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH,
+    WORKBUDDY_SLOT_DISPLAY_NAMES,
+    WORKBUDDY_SLOT_HY4,
+    WORKBUDDY_SLOT_HY4_FLASH,
+    WORKBUDDY_SLOT_MIMO_V2_6_PRO,
+    WORKBUDDY_WRITER_ROTATION_SLOTS,
+    _strip_site_prefix,
+)
 from ..loader import load_project
 from ..models import (
     ChapterArtifact,
@@ -56,7 +77,9 @@ from ..models import (
     resolve_chapter_path,
 )
 from ..planner import AutoNovelPlanner, FinaleVolumeResult, VolumeExtensionResult
+from .public_view import PublicPipelineTracker
 from .stockpile_db import (
+    BookNotFoundError,
     SAFETY_CUSHION_CRITICAL,
     SAFETY_CUSHION_TARGET,
     StockpileDB,
@@ -64,6 +87,113 @@ from .stockpile_db import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Server-side bounded autonomous self-healing policy (zero gate weakening).
+AUTO_HEAL_COOLDOWN_SECS: Tuple[int, ...] = (120, 300, 900)
+AUTO_HEAL_PLANNER_MAX_ATTEMPTS = 2
+_RECOVERABLE_PROSE_RULE_PREFIXES: Tuple[str, ...] = (
+    "LEN_",
+    "RHYTHM_",
+    "TIC_",
+    "AI_TIC_",
+    "HOOK_",
+    "STYLE_",
+)
+_NON_RECOVERABLE_RULE_PREFIXES: Tuple[str, ...] = (
+    "STATE_",
+    "FORESHADOW",
+    "SAFE_",
+    "POV_",
+    "PANEL_",
+)
+_RECOVERABLE_ERROR_TYPES = frozenset(
+    {
+        "LLMRequestError",
+        "LLMStreamTruncatedError",
+        "TimeoutError",
+        "ConnectionError",
+    }
+)
+
+
+def _parse_iso_dt(raw: Any) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=SHANGHAI_TZ)
+    return dt
+
+
+def classify_self_heal_eligibility(book: Mapping[str, Any]) -> Tuple[bool, str, int, int]:
+    """Classify whether an isolated book can safely undergo bounded server-side self-healing.
+
+    Returns (eligible, reason_code, chapter, max_attempts).
+    Strictly rejects manual pauses, deterministic world-state/foreshadow/safety deadlocks,
+    and budget/quota stops without reset confirmation.
+    """
+    status = str(book.get("status") or "")
+    if status != BookRunStatus.ISOLATED_GATE_FAILURE.value:
+        return (False, f"status={status}", 0, 0)
+
+    detail = book.get("isolation_detail")
+    if not isinstance(detail, Mapping):
+        detail = {}
+    paused_reason = str(book.get("paused_reason") or "")
+    if "自愈已达上限" in paused_reason:
+        return (False, "heal_exhausted", int(detail.get("chapter") or 0), 0)
+
+    chapter = int(detail.get("chapter") or 0)
+    if chapter <= 0:
+        m = re.search(r"Chapter\s+(\d+)", paused_reason)
+        if m:
+            chapter = int(m.group(1))
+
+    err_type = str(detail.get("error_type") or "").strip()
+    if err_type in _RECOVERABLE_ERROR_TYPES:
+        return (True, f"transient_{err_type}", chapter, len(AUTO_HEAL_COOLDOWN_SECS))
+
+    if err_type == "PlanningValidationError":
+        return (True, "transient_planner_validation", chapter, AUTO_HEAL_PLANNER_MAX_ATTEMPTS)
+
+    if err_type == "ProductionGateFailure":
+        raw_viols = detail.get("violations")
+        crit_rules: List[str] = []
+        if isinstance(raw_viols, list):
+            for v in raw_viols:
+                if not isinstance(v, Mapping):
+                    continue
+                sev = str(v.get("severity") or "CRITICAL").upper()
+                rid = str(v.get("rule_id") or "").strip().upper()
+                if sev == "CRITICAL" and rid:
+                    crit_rules.append(rid)
+        if not crit_rules:
+            # Fallback to parsing paused_reason when isolation_detail lacked structured violations
+            for m in re.finditer(r"['\"]rule_id['\"]:\s*['\"]([A-Z0-9_]+)['\"]", paused_reason):
+                rid = m.group(1).upper()
+                if rid not in crit_rules:
+                    crit_rules.append(rid)
+            # Exclude WARNING-only RHYTHM_BURSTINESS when parsed from string fallback
+            crit_rules = [r for r in crit_rules if r != "RHYTHM_BURSTINESS"]
+
+        if not crit_rules:
+            return (False, "unknown_gate_violations", chapter, 0)
+        for rid in crit_rules:
+            if any(rid.startswith(p) for p in _NON_RECOVERABLE_RULE_PREFIXES):
+                return (False, f"structural_{rid}", chapter, 0)
+            if not any(rid.startswith(p) for p in _RECOVERABLE_PROSE_RULE_PREFIXES):
+                return (False, f"unclassified_{rid}", chapter, 0)
+        return (True, f"stochastic_prose:{'+'.join(sorted(set(crit_rules)))}", chapter, len(AUTO_HEAL_COOLDOWN_SECS))
+
+    return (False, f"non_recoverable_{err_type or 'unknown'}", chapter, 0)
 
 
 class SchedulerConfigurationError(RuntimeError):
@@ -224,6 +354,10 @@ class MatrixScheduler:
         safety_cushion_target: int = SAFETY_CUSHION_TARGET,
         safety_cushion_critical: int = SAFETY_CUSHION_CRITICAL,
         now_fn: Optional[Callable[[], datetime]] = None,
+        export_only: bool = False,
+        planner_max_consecutive_same_location: Optional[int] = None,
+        auto_heal_enabled: bool = True,
+        auto_heal_cooldown_secs: Sequence[int] = AUTO_HEAL_COOLDOWN_SECS,
     ) -> None:
         self.db = db
         self.projects_root = Path(projects_root).resolve()
@@ -237,10 +371,349 @@ class MatrixScheduler:
         self.safety_cushion_target = int(safety_cushion_target)
         self.safety_cushion_critical = int(safety_cushion_critical)
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI_TZ))
+        # Export-only mode (owner decision 23A): no publishing companion consumes the stockpile,
+        # so books are written straight through their outline instead of stopping at the cushion.
+        self.export_only = bool(export_only)
+        self.planner_max_consecutive_same_location = (
+            int(planner_max_consecutive_same_location)
+            if planner_max_consecutive_same_location is not None
+            else None
+        )
+        self.auto_heal_enabled = bool(auto_heal_enabled)
+        self.auto_heal_cooldown_secs: Tuple[int, ...] = tuple(
+            max(0, int(s)) for s in (auto_heal_cooldown_secs or AUTO_HEAL_COOLDOWN_SECS)
+        ) or AUTO_HEAL_COOLDOWN_SECS
+        self._heal_attempts: Dict[str, Tuple[int, int]] = {}
 
         self._prod_lock = threading.Lock()
         self._bg_stop = threading.Event()
         self._bg_thread: Optional[threading.Thread] = None
+        self._thread_ctx = threading.local()
+        self.pipeline_tracker = PublicPipelineTracker()
+
+        if isinstance(self.provider, RoleModelRouter):
+            self.provider.add_model_switch_listener(self._handle_model_switched)
+            self.provider.add_rate_limit_retry_listener(self._handle_rate_limit_retry)
+            self.provider.add_model_quota_listener(self._handle_model_quota)
+            self.provider.add_usage_listener(self._handle_llm_usage)
+
+    def _resolve_event_book_context(
+        self,
+        event_book_id: str,
+        event_chapter: int,
+    ) -> Tuple[str, str, int]:
+        book_id = event_book_id or str(getattr(self._thread_ctx, "book_id", "") or "")
+        chapter = int(event_chapter or getattr(self._thread_ctx, "chapter", 0) or 0)
+        book_title = str(getattr(self._thread_ctx, "book_title", "") or "")
+        if book_id and not book_title:
+            book_rec = self.db.get_book(book_id)
+            if book_rec:
+                book_title = str(book_rec.get("title") or "")
+        return book_id, book_title, chapter
+
+    def _handle_model_switched(self, event: ModelSwitchEvent) -> None:
+        book_id, book_title, chapter = self._resolve_event_book_context(
+            event.book_id,
+            event.chapter,
+        )
+        from_display = event.from_label or event.from_model
+        to_display = event.to_label or event.to_model
+        ev_type = (
+            event.event_type
+            if event.event_type in ("model_switched", "model_restored")
+            else "model_switched"
+        )
+        saved = self.db.record_model_switch(
+            role=event.role,
+            from_model=from_display,
+            to_model=to_display,
+            reason=event.reason,
+            book_id=book_id,
+            book_title=book_title,
+            chapter=chapter,
+            status_code=event.status_code,
+            upstream_code=event.upstream_code,
+            event_type=ev_type,
+            created_at=event.timestamp,
+        )
+        if ev_type == "model_restored":
+            msg = f"角色 {event.role} 已切回 {to_display}（原模型：{from_display}；{event.reason}）"
+        else:
+            msg = f"角色 {event.role} 模型已从 {from_display} 切到 {to_display}（原因：{event.reason}）"
+        self._emit(
+            SSE_PIPELINE_MODEL_EVENT,
+            book_id=book_id,
+            chapter=chapter,
+            message=msg,
+            data={
+                "kind": ev_type,
+                "role": event.role,
+                "from_model": event.from_model,
+                "to_model": event.to_model,
+                "reason": event.reason,
+            },
+        )
+        self._emit(
+            SSE_CPA_QUOTA_ALERT,
+            book_id=book_id,
+            chapter=chapter,
+            message=msg,
+            data={
+                "kind": ev_type,
+                "event_type": ev_type,
+                "event_id": saved["id"],
+                "role": event.role,
+                "from_model": from_display,
+                "to_model": to_display,
+                "from_model_id": event.from_model,
+                "to_model_id": event.to_model,
+                "reason": event.reason,
+                "book_title": book_title,
+                "status_code": event.status_code,
+                "upstream_code": event.upstream_code,
+            },
+        )
+
+    def _handle_rate_limit_retry(self, event: RateLimitRetryEvent) -> None:
+        book_id, book_title, chapter = self._resolve_event_book_context(
+            event.book_id,
+            event.chapter,
+        )
+        model_display = event.model_label or event.model
+        wait_val = float(event.wait_seconds)
+        wait_str = str(int(wait_val)) if wait_val.is_integer() else f"{wait_val:g}"
+        retry_msg = (
+            f"{model_display} 被限流，第 {event.attempt} 次等待重试"
+            f"（共 {event.max_retries} 次，等待 {wait_str} 秒）"
+        )
+        saved = self.db.record_model_switch(
+            role=event.role,
+            from_model=model_display,
+            to_model=model_display,
+            reason=event.reason,
+            book_id=book_id,
+            book_title=book_title,
+            chapter=chapter,
+            status_code=event.status_code,
+            upstream_code="rate_limit_exceeded",
+            event_type="rate_limit_retry",
+            retry_attempt=event.attempt,
+            max_retries=event.max_retries,
+            wait_seconds=wait_val,
+            created_at=event.timestamp,
+        )
+        self._emit(
+            SSE_PIPELINE_MODEL_EVENT,
+            book_id=book_id,
+            chapter=chapter,
+            message=retry_msg,
+            data={
+                "kind": "rate_limit_retry",
+                "role": event.role,
+                "model": event.model,
+                "retry_attempt": event.attempt,
+                "max_retries": event.max_retries,
+                "wait_seconds": wait_val,
+                "reason": event.reason,
+            },
+        )
+        self._emit(
+            SSE_CPA_QUOTA_ALERT,
+            book_id=book_id,
+            chapter=chapter,
+            message=retry_msg,
+            data={
+                "kind": "rate_limit_retry",
+                "event_type": "rate_limit_retry",
+                "event_id": saved["id"],
+                "role": event.role,
+                "model": model_display,
+                "model_id": event.model,
+                "from_model": model_display,
+                "to_model": model_display,
+                "retry_attempt": event.attempt,
+                "max_retries": event.max_retries,
+                "wait_seconds": wait_val,
+                "reason": event.reason,
+                "book_title": book_title,
+                "status_code": event.status_code,
+            },
+        )
+
+    def _handle_llm_usage(self, event: ModelUsageEvent) -> None:
+        book_id, _book_title, chapter = self._resolve_event_book_context(
+            event.book_id,
+            event.chapter,
+        )
+        self._emit(
+            SSE_PIPELINE_TOKEN_USAGE,
+            book_id=book_id,
+            chapter=chapter,
+            message=(
+                f"{event.role} {event.model} usage: "
+                f"prompt={event.prompt_tokens} comp={event.completion_tokens} "
+                f"reason={event.reasoning_tokens} total={event.total_tokens}"
+            ),
+            data=event.to_dict(),
+        )
+
+    def _handle_model_quota(self, snap: ModelQuotaSnapshot) -> None:
+        saved = self.db.upsert_model_quota(
+            model=snap.model,
+            model_label=snap.model_label,
+            raw_model=snap.raw_model,
+            percent=snap.percent,
+            reset_at=snap.reset_at,
+            reset_at_raw=snap.reset_at_raw,
+            shared_models=snap.shared_models,
+            role=snap.role,
+            updated_at=snap.updated_at,
+        )
+        book_id, _book_title, chapter = self._resolve_event_book_context("", 0)
+        self._emit(
+            SSE_PIPELINE_MODEL_EVENT,
+            book_id=book_id,
+            chapter=chapter,
+            message=f"{snap.model} quota {snap.percent}%",
+            data={
+                "kind": "quota_updated",
+                "role": snap.role,
+                "model": snap.model,
+                "quota": {
+                    "model": saved["model"],
+                    "label": saved["model_label"],
+                    "has_quota": True,
+                    "percent": saved["percent"],
+                    "reset_at": saved["reset_at"],
+                    "updated_at": saved["updated_at"],
+                },
+            },
+        )
+
+    def get_model_quotas(self) -> List[Dict[str, Any]]:
+        """Return latest WorkBuddy usage.quota snapshots merged with configured whitelist models."""
+        persisted = self.db.list_model_quotas()
+        by_model: Dict[str, Dict[str, Any]] = {}
+        by_bare: Dict[str, Dict[str, Any]] = {}
+        for row in persisted:
+            m = str(row.get("model") or "").strip()
+            if not m:
+                continue
+            by_model[m] = row
+            bare = _strip_site_prefix(m).lower()
+            if bare and bare not in by_bare:
+                by_bare[bare] = row
+
+        def _find_row(model_id: str) -> Optional[Dict[str, Any]]:
+            if model_id in by_model:
+                return by_model[model_id]
+            bare = _strip_site_prefix(model_id).lower()
+            if bare in by_bare:
+                return by_bare[bare]
+            return None
+
+        items: List[Dict[str, Any]] = []
+        seen_models: set[str] = set()
+        router = self._get_router()
+        catalog = getattr(router, "workbuddy_catalog", None) if router is not None else None
+
+        if catalog is not None:
+            display_slots = (
+                WORKBUDDY_SLOT_HY4_FLASH,
+                WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH,
+                WORKBUDDY_SLOT_MIMO_V2_6_PRO,
+                WORKBUDDY_SLOT_HY4,
+            )
+            slot_map = catalog.slot_to_model()
+            for slot in display_slots:
+                model_id = slot_map[slot]
+                seen_models.add(model_id)
+                row = _find_row(model_id)
+                if row is not None:
+                    seen_models.add(row["model"])
+                items.append(
+                    {
+                        "slot": slot,
+                        "model": model_id,
+                        "label": WORKBUDDY_SLOT_DISPLAY_NAMES[slot],
+                        "in_rotation": slot in WORKBUDDY_WRITER_ROTATION_SLOTS,
+                        "manual_only": slot in WORKBUDDY_MANUAL_ONLY_SLOTS,
+                        "has_quota": row is not None,
+                        "percent": float(row["percent"]) if row is not None else None,
+                        "reset_at": str(row["reset_at"]) if row is not None else "",
+                        "reset_at_raw": str(row["reset_at_raw"]) if row is not None else "",
+                        "raw_model": str(row["raw_model"]) if row is not None else "",
+                        "shared_models": list(row["shared_models"]) if row is not None else [],
+                        "role": str(row["role"]) if row is not None else "",
+                        "updated_at": str(row["updated_at"]) if row is not None else "",
+                    }
+                )
+        elif router is not None:
+            ordered_models: List[Tuple[str, str, bool, bool]] = []
+            seen_cfg: set[str] = set()
+            for role in ("writer", "planner", "critic", "polisher"):
+                if not router.has_role(role):
+                    continue
+                cfg = router.get_role_config(role)
+                candidates = list(cfg.model_whitelist) or list(cfg.rotation_models) or [cfg.model]
+                for model_id in candidates:
+                    if not model_id or model_id in seen_cfg:
+                        continue
+                    seen_cfg.add(model_id)
+                    ordered_models.append(
+                        (
+                            model_id,
+                            cfg.model_labels.get(model_id, "") or model_id,
+                            model_id in cfg.rotation_models,
+                            model_id in cfg.manual_only_models,
+                        )
+                    )
+            for model_id, label, in_rot, manual_only in ordered_models:
+                seen_models.add(model_id)
+                row = _find_row(model_id)
+                if row is not None:
+                    seen_models.add(row["model"])
+                items.append(
+                    {
+                        "slot": "",
+                        "model": model_id,
+                        "label": label,
+                        "in_rotation": bool(in_rot),
+                        "manual_only": bool(manual_only),
+                        "has_quota": row is not None,
+                        "percent": float(row["percent"]) if row is not None else None,
+                        "reset_at": str(row["reset_at"]) if row is not None else "",
+                        "reset_at_raw": str(row["reset_at_raw"]) if row is not None else "",
+                        "raw_model": str(row["raw_model"]) if row is not None else "",
+                        "shared_models": list(row["shared_models"]) if row is not None else [],
+                        "role": str(row["role"]) if row is not None else "",
+                        "updated_at": str(row["updated_at"]) if row is not None else "",
+                    }
+                )
+
+        for row in persisted:
+            m = str(row.get("model") or "").strip()
+            if not m or m in seen_models:
+                continue
+            seen_models.add(m)
+            items.append(
+                {
+                    "slot": "",
+                    "model": m,
+                    "label": str(row.get("model_label") or m),
+                    "in_rotation": False,
+                    "manual_only": False,
+                    "has_quota": True,
+                    "percent": float(row["percent"]),
+                    "reset_at": str(row.get("reset_at") or ""),
+                    "reset_at_raw": str(row.get("reset_at_raw") or ""),
+                    "raw_model": str(row.get("raw_model") or ""),
+                    "shared_models": list(row.get("shared_models") or []),
+                    "role": str(row.get("role") or ""),
+                    "updated_at": str(row.get("updated_at") or ""),
+                }
+            )
+        return items
 
     def _emit(
         self,
@@ -259,7 +732,18 @@ class MatrixScheduler:
             data=dict(data or {}),
             timestamp=shanghai_now(self._now_fn).isoformat(),
         )
+        titles: Dict[str, str] = {}
+        if book_id:
+            try:
+                rec = self.db.get_book(book_id)
+                titles[book_id] = str(rec.get("title") or book_id)
+            except BookNotFoundError:
+                titles[book_id] = book_id
+        self.pipeline_tracker.observe(payload, titles)
         return self.event_broker.publish(payload)
+
+    def get_public_pipeline_snapshot(self) -> Dict[str, Any]:
+        return self.pipeline_tracker.snapshot(self.db, self)
 
     def _get_router(self) -> Optional[RoleModelRouter]:
         if isinstance(self.provider, RoleModelRouter):
@@ -273,7 +757,11 @@ class MatrixScheduler:
             raise SchedulerConfigurationError(
                 "LLM provider/RoleModelRouter is not configured for AutoNovelPlanner."
             )
-        return AutoNovelPlanner(self.provider)
+        return AutoNovelPlanner(
+            self.provider,
+            max_validation_retries=5,
+            max_consecutive_same_location=self.planner_max_consecutive_same_location,
+        )
 
     # -----------------------------------------------------------------------
     # MatrixControlPort Implementation
@@ -324,7 +812,12 @@ class MatrixScheduler:
     def get_book_status(self, book_id: str) -> BookSummaryResponse:
         return self.db.get_book_summary(book_id)
 
-    def auto_create_book(self, request: AutoCreateBookRequest) -> BookSummaryResponse:
+    def auto_create_book(
+        self,
+        request: AutoCreateBookRequest,
+        *,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> BookSummaryResponse:
         get_genre(request.genre_id)
         pid = (request.project_id or "").strip()
         if not pid or "/" in pid or "\\" in pid or ".." in pid:
@@ -344,6 +837,13 @@ class MatrixScheduler:
                 f"Invalid project_id {request.project_id!r}: cannot point to projects_root"
             )
         planner = self._get_planner()
+        self._emit(
+            SSE_PIPELINE_STAGE,
+            book_id=pid,
+            chapter=0,
+            message=f"[{pid}] 立项开始",
+            data={"stage": "plan", "status": "running", "detail": "三源立项与分卷大纲生成中"},
+        )
 
         result = planner.plan_new_project(
             project_id=pid,
@@ -356,6 +856,8 @@ class MatrixScheduler:
             motif_store=self.motif_store,
             benchmark_chapters=request.benchmark_chapters or None,
             target_chapters=request.target_chapters,
+            creative_brief=request.creative_brief,
+            on_progress=on_progress,
         )
         proj = result.project
         self.db.register_book(
@@ -377,6 +879,17 @@ class MatrixScheduler:
             alternate_blurbs=proj.meta.alternate_blurbs,
             opening_motif=result.opening_motif,
             golden_finger_type=result.golden_finger_type,
+        )
+        self._emit(
+            SSE_PIPELINE_STAGE,
+            book_id=proj.meta.project_id,
+            chapter=0,
+            message=f"[{proj.meta.project_id}] 立项完成（{len(proj.scenes)} 章）",
+            data={
+                "stage": "plan",
+                "status": "done",
+                "detail": f"《{proj.meta.title}》共 {len(proj.scenes)} 章大纲就绪",
+            },
         )
         self.event_broker.notify_poll_waiters()
         return self.db.get_book_summary(proj.meta.project_id)
@@ -501,11 +1014,12 @@ class MatrixScheduler:
 
     def pause_book(self, book_id: str, reason: str = "") -> Dict[str, Any]:
         updated = self.db.update_book_status(
-            book_id, BookRunStatus.PAUSED_QUOTA_EXHAUSTED, paused_reason=reason or "Manually paused"
+            book_id, BookRunStatus.PAUSED_MANUAL, paused_reason=reason or "Manually paused"
         )
         return {"book_id": book_id, "status": updated["status"], "reason": updated["paused_reason"]}
 
     def resume_book(self, book_id: str) -> Dict[str, Any]:
+        self._heal_attempts.pop(book_id, None)
         updated = self.db.update_book_status(
             book_id, BookRunStatus.ACTIVE, paused_reason="", isolation_detail={}
         )
@@ -523,6 +1037,17 @@ class MatrixScheduler:
                 continue
             bid = book["book_id"]
             stockpiled = self.db.count_stockpiled(bid)
+            if self.export_only:
+                queue_items.append(
+                    QueuedProductionItem(
+                        book_id=bid,
+                        title=book["title"],
+                        stockpiled_count=stockpiled,
+                        priority_tier=1,
+                        urgent=False,
+                    )
+                )
+                continue
             if stockpiled < self.safety_cushion_target:
                 urgent = stockpiled < self.safety_cushion_critical
                 tier = 0 if urgent else 1
@@ -606,6 +1131,24 @@ class MatrixScheduler:
             "isolated_at": shanghai_now(self._now_fn).isoformat(),
         }
 
+    def _isolate_on_error(self, book_id: str, chapter: int, what: str, exc: BaseException) -> Dict[str, Any]:
+        """Stop one book visibly (circuit breaker) instead of letting the loop retry forever."""
+        detail = {"error_type": type(exc).__name__, "error": f"{what}：{exc}", "chapter": int(chapter)}
+        self.db.update_book_status(
+            book_id,
+            BookRunStatus.ISOLATED_GATE_FAILURE,
+            paused_reason=f"Chapter {chapter} {what}: {exc}",
+            isolation_detail=detail,
+        )
+        self._emit(
+            SSE_BOOK_ISOLATED,
+            book_id=book_id,
+            chapter=chapter,
+            message=f"Book '{book_id}' isolated: {what}",
+            data=detail,
+        )
+        return {"book_id": book_id, "status": BookRunStatus.ISOLATED_GATE_FAILURE.value, "detail": detail}
+
     def produce_next_chapter(self, book_id: str) -> Dict[str, Any]:
         """Generate & stockpile the next unproduced chapter for one book with fault isolation."""
         book = self.db.get_book(book_id)
@@ -623,7 +1166,17 @@ class MatrixScheduler:
             if project.meta.is_final_volume:
                 self.db.update_book_status(book_id, BookRunStatus.COMPLETED, paused_reason="All chapters completed")
                 return {"book_id": book_id, "status": "COMPLETED"}
-            return {"book_id": book_id, "status": "NO_OUTLINED_CHAPTERS"}
+            if not self.export_only:
+                return {"book_id": book_id, "status": "NO_OUTLINED_CHAPTERS"}
+            if project.meta.contract_track == "complete_150k":
+                # lv0_1 books are planned as one complete outline; finishing it finishes the book.
+                self.db.update_book_status(book_id, BookRunStatus.COMPLETED, paused_reason="Complete outline written")
+                return {"book_id": book_id, "status": "COMPLETED"}
+            try:
+                ext = self.extend_book_volume(book_id)
+            except Exception as exc:
+                return self._isolate_on_error(book_id, len(existing_chs) + 1, "续写下一卷大纲失败", exc)
+            return {"book_id": book_id, "status": "EXTENDED", "detail": ext}
 
         output_dir = project_dir / "output"
 
@@ -651,6 +1204,15 @@ class MatrixScheduler:
                 on_progress=_forward_progress,
             )
 
+        started_monotonic = time.monotonic()
+        prev_ctx = (
+            getattr(self._thread_ctx, "book_id", ""),
+            getattr(self._thread_ctx, "book_title", ""),
+            getattr(self._thread_ctx, "chapter", 0),
+        )
+        self._thread_ctx.book_id = book_id
+        self._thread_ctx.book_title = str(book.get("title") or "")
+        self._thread_ctx.chapter = int(next_scene.chapter)
         try:
             manifest = engine.run(target_chapters=[next_scene.chapter], resume=False, on_progress=_forward_progress)
         except ProductionGateFailure as exc:
@@ -669,6 +1231,8 @@ class MatrixScheduler:
                 data=iso_detail,
             )
             return {"book_id": book_id, "status": BookRunStatus.ISOLATED_GATE_FAILURE.value, "detail": iso_detail}
+        except (LLMRequestError, LLMStreamTruncatedError) as exc:
+            return self._isolate_on_error(book_id, next_scene.chapter, "上游模型请求失败", exc)
         except (QuotaExhaustedError, BudgetCircuitBreakerError) as exc:
             self.db.update_book_status(
                 book_id,
@@ -676,13 +1240,29 @@ class MatrixScheduler:
                 paused_reason=str(exc),
             )
             self._emit(
+                SSE_PIPELINE_MODEL_EVENT,
+                book_id=book_id,
+                chapter=next_scene.chapter,
+                message=str(exc),
+                data={
+                    "kind": "quota_exhausted",
+                    "reason": str(exc),
+                },
+            )
+            self._emit(
                 SSE_CPA_QUOTA_ALERT,
                 book_id=book_id,
                 chapter=next_scene.chapter,
                 message=str(exc),
-                data={"error_type": type(exc).__name__},
+                data={
+                    "error_type": type(exc).__name__,
+                    "kind": "quota_exhausted",
+                    "reason": str(exc),
+                },
             )
             return {"book_id": book_id, "status": BookRunStatus.PAUSED_QUOTA_EXHAUSTED.value, "error": str(exc)}
+        finally:
+            self._thread_ctx.book_id, self._thread_ctx.book_title, self._thread_ctx.chapter = prev_ctx
 
         chapters_dir = output_dir / "chapters"
         ch_path = resolve_chapter_path(chapters_dir, next_scene.chapter)
@@ -700,6 +1280,13 @@ class MatrixScheduler:
         author_note = str(ch_summary.get("author_note") or "")
         sha256_val = str(ch_summary.get("sha256") or "")
         locked_val = bool(ch_summary.get("locked", next_scene.locked))
+        actual_model = str(ch_summary.get("model") or "").strip()
+        if not actual_model:
+            meta_file = chapters_dir / f"chapter_{next_scene.chapter:04d}.meta.json"
+            if meta_file.is_file():
+                meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(meta_obj, dict):
+                    actual_model = str(meta_obj.get("model") or "").strip()
 
         item = self.db.add_stockpiled_chapter(
             book_id,
@@ -709,6 +1296,57 @@ class MatrixScheduler:
             author_note=author_note,
             sha256=sha256_val,
             locked=locked_val,
+            model=actual_model,
+        )
+        duration_sec = time.monotonic() - started_monotonic
+        self.db.record_production_stat(
+            book_id,
+            item.chapter,
+            duration_sec=duration_sec,
+            attempts_used=int(ch_summary["attempts_used"]),
+            rewrites_triggered=int(ch_summary["rewrites_triggered"]),
+            char_count=item.char_count,
+            model=actual_model,
+        )
+        self._emit(
+            SSE_PIPELINE_CHAPTER_LOCKED,
+            book_id=book_id,
+            chapter=item.chapter,
+            message=f"LOCKED ch{item.chapter:04d} sha256:{item.sha256[:12]}",
+            data={
+                "chapter": item.chapter,
+                "title": public_title,
+                "char_count": item.char_count,
+                "sha256_prefix": item.sha256[:12],
+                "model": actual_model,
+                "duration_sec": round(duration_sec, 1),
+                "attempts_used": int(ch_summary["attempts_used"]),
+                "rewrites_triggered": int(ch_summary["rewrites_triggered"]),
+            },
+        )
+        self._emit(
+            SSE_PIPELINE_STAGE,
+            book_id=book_id,
+            chapter=item.chapter,
+            message=f"ch{item.chapter:04d} 已入库可导出",
+            data={
+                "stage": "export",
+                "status": "done",
+                "char_count": item.char_count,
+                "model": actual_model,
+                "detail": "已入库 · 可随时导出成书包",
+            },
+        )
+        self._emit(
+            SSE_PIPELINE_STAGE,
+            book_id=book_id,
+            chapter=item.chapter,
+            message="待机 / 等待下一章",
+            data={
+                "stage": "idle",
+                "status": "idle",
+                "detail": "待机 / 等待下一章",
+            },
         )
         self.event_broker.notify_poll_waiters()
         return {
@@ -716,8 +1354,119 @@ class MatrixScheduler:
             "status": "PRODUCED",
             "chapter": item.chapter,
             "char_count": item.char_count,
+            "model": item.model,
             "stockpiled_count": self.db.count_stockpiled(book_id),
         }
+
+    def run_self_healing_pass(self) -> List[Dict[str, Any]]:
+        """Autonomously recover transient/stochastic book isolations after exponential cooldown.
+
+        Never weakens any quality gate, never resumes PAUSED_MANUAL or structural STATE_* deadlocks,
+        and enforces a strict per-chapter retry ceiling so failed books cannot loop endlessly.
+        """
+        if not self.auto_heal_enabled:
+            return []
+
+        now = shanghai_now(self._now_fn)
+        healed: List[Dict[str, Any]] = []
+        with self._prod_lock:
+            for book in self.db.list_books():
+                bid = str(book["book_id"])
+                status = str(book["status"])
+
+                # Clear heal counter once the book progresses past the previously failing chapter
+                if bid in self._heal_attempts:
+                    prev_ch, _ = self._heal_attempts[bid]
+                    if status == BookRunStatus.ACTIVE.value:
+                        existing = self.db.get_existing_chapter_numbers(bid)
+                        if prev_ch in existing or (existing and max(existing) >= prev_ch):
+                            self._heal_attempts.pop(bid, None)
+
+                # Also allow PAUSED_QUOTA_EXHAUSTED (not BudgetCircuitBreaker) to self-heal once quota resets
+                if status == BookRunStatus.PAUSED_QUOTA_EXHAUSTED.value:
+                    paused_reason = str(book.get("paused_reason") or "")
+                    if "BudgetCircuitBreaker" in paused_reason or "budget" in paused_reason.lower():
+                        continue
+                    quotas = self.db.list_model_quotas()
+                    reset_times = [
+                        _parse_iso_dt(q.get("reset_at"))
+                        for q in quotas
+                        if q.get("reset_at")
+                    ]
+                    valid_resets = [dt for dt in reset_times if dt is not None]
+                    if valid_resets and any((now - dt).total_seconds() >= 60 for dt in valid_resets):
+                        iso_dt = _parse_iso_dt(book.get("updated_at"))
+                        if iso_dt is None or (now - iso_dt).total_seconds() >= 60:
+                            self.db.update_book_status(bid, BookRunStatus.ACTIVE, paused_reason="")
+                            msg = f"[SelfHeal] 免费/轮换模型额度已重置，自动恢复《{book['title']}》生产"
+                            logger.info(msg)
+                            self._emit(
+                                SSE_PIPELINE_MODEL_EVENT,
+                                book_id=bid,
+                                message=msg,
+                                data={"kind": "self_heal", "reason": "quota_reset_elapsed"},
+                            )
+                            healed.append({"book_id": bid, "chapter": 0, "reason": "quota_reset_elapsed", "attempt": 1})
+                    continue
+
+                eligible, reason_code, chapter, cap_max = classify_self_heal_eligibility(book)
+                if not eligible:
+                    continue
+
+                effective_max = min(cap_max, len(self.auto_heal_cooldown_secs))
+                prev_ch, attempts_done = self._heal_attempts.get(bid, (chapter, 0))
+                if prev_ch != chapter:
+                    attempts_done = 0
+
+                if attempts_done >= effective_max:
+                    paused_reason = str(book.get("paused_reason") or "")
+                    if "自愈已达上限" not in paused_reason:
+                        self.db.update_book_status(
+                            bid,
+                            BookRunStatus.ISOLATED_GATE_FAILURE,
+                            paused_reason=f"[自愈已达上限 {effective_max}/{effective_max}，待人工排查] {paused_reason}",
+                        )
+                    continue
+
+                detail = book.get("isolation_detail") if isinstance(book.get("isolation_detail"), Mapping) else {}
+                iso_dt = _parse_iso_dt(detail.get("isolated_at")) or _parse_iso_dt(book.get("updated_at"))
+                required_wait = self.auto_heal_cooldown_secs[min(attempts_done, len(self.auto_heal_cooldown_secs) - 1)]
+                elapsed = (now - iso_dt).total_seconds() if iso_dt is not None else required_wait
+                if elapsed < required_wait:
+                    continue
+
+                next_attempt = attempts_done + 1
+                self._heal_attempts[bid] = (chapter, next_attempt)
+                self.db.update_book_status(bid, BookRunStatus.ACTIVE, paused_reason="")
+                msg = (
+                    f"[SelfHeal] 检测到可恢复隔离（{reason_code}），冷却 {int(elapsed)}s 后自动恢复"
+                    f"《{book['title']}》第 {chapter} 章（自愈第 {next_attempt}/{effective_max} 轮）"
+                )
+                logger.info(msg)
+                print(msg, flush=True)
+                self._emit(
+                    SSE_PIPELINE_MODEL_EVENT,
+                    book_id=bid,
+                    chapter=chapter,
+                    message=msg,
+                    data={
+                        "kind": "self_heal",
+                        "reason": reason_code,
+                        "heal_attempt": next_attempt,
+                        "max_heal_attempts": effective_max,
+                        "cooldown_elapsed_sec": round(elapsed, 1),
+                    },
+                )
+                healed.append(
+                    {
+                        "book_id": bid,
+                        "chapter": chapter,
+                        "reason": reason_code,
+                        "attempt": next_attempt,
+                        "max_attempts": effective_max,
+                    }
+                )
+        return healed
 
     def run_production_cycle(self, *, max_chapters_per_cycle: Optional[int] = None) -> Dict[str, Any]:
         """Inspect cushion levels and produce chapters in priority order (<6 first) with fault isolation."""
@@ -749,6 +1498,7 @@ class MatrixScheduler:
         def _loop() -> None:
             while not self._bg_stop.is_set():
                 try:
+                    self.run_self_healing_pass()
                     self.run_production_cycle(max_chapters_per_cycle=5)
                 except SchedulerConfigurationError as exc:
                     logger.warning("Scheduler cycle skipped (unconfigured): %s", exc)
@@ -764,6 +1514,13 @@ class MatrixScheduler:
         if self._bg_thread is not None and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=timeout_sec)
         self._bg_thread = None
+
+    def close(self, timeout_sec: float = 5.0) -> None:
+        """Stop the background loop and close the underlying StockpileDB (idempotent)."""
+        try:
+            self.stop_background_loop(timeout_sec=timeout_sec)
+        finally:
+            self.db.close()
 
     # -----------------------------------------------------------------------
     # Helpers for Chapter Lock, Extend, Export, Cover & CPA Bindings
@@ -985,6 +1742,15 @@ class MatrixScheduler:
                         f"({existing.base_url!r} -> {binding.base_url!r}) requires re-provisioning "
                         "credentials; existing API keys are not reused across origins."
                     )
+                next_rotation: Tuple[str, ...] = existing.rotation_models
+                if existing.model_whitelist:
+                    if binding.model in existing.manual_only_models:
+                        next_rotation = ()
+                    elif binding.model in existing.rotation_models:
+                        idx = existing.rotation_models.index(binding.model)
+                        next_rotation = existing.rotation_models[idx:]
+                    else:
+                        next_rotation = ()
                 new_cfg = RoleEndpointConfig(
                     role=binding.role,
                     base_url=binding.base_url,
@@ -999,6 +1765,12 @@ class MatrixScheduler:
                     input_cost_per_1m=existing.input_cost_per_1m,
                     output_cost_per_1m=existing.output_cost_per_1m,
                     image_cost_per_call=existing.image_cost_per_call,
+                    model_whitelist=existing.model_whitelist,
+                    rotation_models=next_rotation,
+                    manual_only_models=existing.manual_only_models,
+                    model_cooldown_sec=existing.model_cooldown_sec,
+                    rate_limit_backoff_sec=existing.rate_limit_backoff_sec,
+                    model_labels=dict(existing.model_labels),
                 )
                 router.update_role(new_cfg)
             else:

@@ -49,6 +49,8 @@ API_CPA_MODELS = "/api/cpa/models"
 API_CPA_USAGE = "/api/cpa/usage"
 API_CPA_OAUTH = "/api/cpa/oauth"
 API_CPA_BINDINGS = "/api/cpa/bindings"
+API_MODEL_SWITCHES = "/api/model-switches"
+API_MODEL_QUOTAS = "/api/model-quotas"
 
 API_COMPANION_POLL = "/api/companion/poll"
 API_COMPANION_LEASE = "/api/companion/lease"
@@ -58,6 +60,20 @@ API_COMPANION_CAPTCHA = "/api/companion/captcha"
 API_COMPANION_RESUME = "/api/companion/resume"
 
 API_EVENTS_STREAM = "/api/events/stream"
+
+# Public read-only studio (no auth; owner Web UI grill-me Q6/Q8/Q10)
+API_PUBLIC_BOOKS = "/api/public/books"
+API_PUBLIC_BOOK = "/api/public/books/{book_id}"
+API_PUBLIC_CHAPTER = "/api/public/books/{book_id}/chapters/{chapter}"
+API_PUBLIC_EVENTS_STREAM = "/api/public/events/stream"
+API_PUBLIC_PIPELINE = "/api/public/pipeline"
+
+# Admin new-book wizard and production KPI (admin auth)
+API_WIZARD_SESSIONS = "/api/wizard/sessions"
+API_WIZARD_SESSION = "/api/wizard/sessions/{session_id}"
+API_WIZARD_ANSWER = "/api/wizard/sessions/{session_id}/answer"
+API_WIZARD_CONFIRM = "/api/wizard/sessions/{session_id}/confirm"
+API_PRODUCTION_KPI = "/api/production/kpi"
 
 ALL_API_ROUTES: Tuple[str, ...] = (
     API_HEALTH,
@@ -80,6 +96,8 @@ ALL_API_ROUTES: Tuple[str, ...] = (
     API_CPA_USAGE,
     API_CPA_OAUTH,
     API_CPA_BINDINGS,
+    API_MODEL_SWITCHES,
+    API_MODEL_QUOTAS,
     API_COMPANION_POLL,
     API_COMPANION_LEASE,
     API_COMPANION_RECEIPT,
@@ -87,6 +105,16 @@ ALL_API_ROUTES: Tuple[str, ...] = (
     API_COMPANION_CAPTCHA,
     API_COMPANION_RESUME,
     API_EVENTS_STREAM,
+    API_PUBLIC_BOOKS,
+    API_PUBLIC_BOOK,
+    API_PUBLIC_CHAPTER,
+    API_PUBLIC_EVENTS_STREAM,
+    API_PUBLIC_PIPELINE,
+    API_WIZARD_SESSIONS,
+    API_WIZARD_SESSION,
+    API_WIZARD_ANSWER,
+    API_WIZARD_CONFIRM,
+    API_PRODUCTION_KPI,
 )
 
 
@@ -160,6 +188,7 @@ class BookRunStatus(str, Enum):
     ISOLATED_GATE_FAILURE = "ISOLATED_GATE_FAILURE"
     PAUSED_AUTH_CAPTCHA = "PAUSED_AUTH_CAPTCHA"
     PAUSED_QUOTA_EXHAUSTED = "PAUSED_QUOTA_EXHAUSTED"
+    PAUSED_MANUAL = "PAUSED_MANUAL"
     CUT_LOSS = "CUT_LOSS"
     COMPLETED = "COMPLETED"
 
@@ -190,6 +219,11 @@ SSE_COMPANION_RESUMED = "companion_resumed"
 SSE_METRICS_COLLECTED = "metrics_collected"
 SSE_RACING_DECISION = "racing_decision"
 SSE_CPA_QUOTA_ALERT = "cpa_quota_alert"
+SSE_PIPELINE_STAGE = "pipeline_stage"
+SSE_PIPELINE_TOKEN_USAGE = "pipeline_token_usage"
+SSE_PIPELINE_GATE_REPORT = "pipeline_gate_report"
+SSE_PIPELINE_MODEL_EVENT = "pipeline_model_event"
+SSE_PIPELINE_CHAPTER_LOCKED = "pipeline_chapter_locked"
 
 ALL_SSE_EVENTS: Tuple[str, ...] = (
     SSE_HEARTBEAT,
@@ -207,6 +241,11 @@ ALL_SSE_EVENTS: Tuple[str, ...] = (
     SSE_METRICS_COLLECTED,
     SSE_RACING_DECISION,
     SSE_CPA_QUOTA_ALERT,
+    SSE_PIPELINE_STAGE,
+    SSE_PIPELINE_TOKEN_USAGE,
+    SSE_PIPELINE_GATE_REPORT,
+    SSE_PIPELINE_MODEL_EVENT,
+    SSE_PIPELINE_CHAPTER_LOCKED,
 )
 
 
@@ -493,6 +532,7 @@ class AutoCreateBookRequest:
     hot_keywords: List[str] = field(default_factory=list)
     benchmark_chapters: List[str] = field(default_factory=list)
     target_chapters: Optional[int] = None
+    creative_brief: str = ""
 
     def __post_init__(self) -> None:
         if not self.project_id or not str(self.project_id).strip():
@@ -520,6 +560,7 @@ class AutoCreateBookRequest:
             target_chapters=(
                 int(data["target_chapters"]) if data.get("target_chapters") is not None else None
             ),
+            creative_brief=str(data.get("creative_brief", "")),
         )
 
 
@@ -581,6 +622,7 @@ class ChapterStatusItem:
     scheduled_at: str = ""
     published_at: str = ""
     error_message: str = ""
+    model: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -598,6 +640,7 @@ class ChapterStatusItem:
             scheduled_at=str(data.get("scheduled_at", "")),
             published_at=str(data.get("published_at", "")),
             error_message=str(data.get("error_message", "")),
+            model=str(data.get("model", "")),
         )
 
 
@@ -992,6 +1035,16 @@ __all__ = [
     "API_CPA_OAUTH",
     "API_CPA_USAGE",
     "API_EVENTS_STREAM",
+    "API_MODEL_SWITCHES",
+    "API_PRODUCTION_KPI",
+    "API_PUBLIC_BOOK",
+    "API_PUBLIC_BOOKS",
+    "API_PUBLIC_CHAPTER",
+    "API_PUBLIC_EVENTS_STREAM",
+    "API_WIZARD_ANSWER",
+    "API_WIZARD_CONFIRM",
+    "API_WIZARD_SESSION",
+    "API_WIZARD_SESSIONS",
     "API_GENRES",
     "API_HEALTH",
     "AutoCreateBookRequest",

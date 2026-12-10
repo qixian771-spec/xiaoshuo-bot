@@ -497,6 +497,7 @@ class TestWorldStateV2(unittest.TestCase):
             pyramid.record_chapter(
                 ch,
                 body,
+                virtual_day=ch + 1,
                 title=f"章名{ch}",
                 summary=summary,
                 character_ids=chars,
@@ -514,6 +515,7 @@ class TestWorldStateV2(unittest.TestCase):
         ctx_120 = pyramid.compile_context(
             active_character_ids=["hero", "ch05_mentor"],
             active_asset_ids=["jade_seal"],
+            current_virtual_day=122,
         )
         self.assertLessEqual(len(ctx_120), 5200)
         self.assertIn("沈老(ch05_mentor)", ctx_120)
@@ -527,6 +529,7 @@ class TestWorldStateV2(unittest.TestCase):
             pyramid.record_chapter(
                 ch,
                 body,
+                virtual_day=ch + 1,
                 title=f"大章{ch}",
                 summary=f"第{ch}章万界征伐持续推进，陈屿收编第{ch}处关隘。",
                 character_ids=["hero"],
@@ -538,6 +541,7 @@ class TestWorldStateV2(unittest.TestCase):
         ctx_500 = pyramid.compile_context(
             active_character_ids=["hero", "ch05_mentor"],
             active_asset_ids=["jade_seal"],
+            current_virtual_day=502,
         )
         self.assertLessEqual(len(ctx_500), 5200)
         self.assertIn("沈老(ch05_mentor)", ctx_500)
@@ -553,6 +557,7 @@ class TestWorldStateV2(unittest.TestCase):
                 loaded.compile_context(
                     active_character_ids=["hero", "ch05_mentor"],
                     active_asset_ids=["jade_seal"],
+                    current_virtual_day=502,
                 ),
                 ctx_500,
             )

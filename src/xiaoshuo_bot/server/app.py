@@ -37,6 +37,13 @@ from ..contracts import (
     API_EVENTS_STREAM,
     API_GENRES,
     API_HEALTH,
+    API_MODEL_QUOTAS,
+    API_MODEL_SWITCHES,
+    API_PRODUCTION_KPI,
+    API_PUBLIC_BOOKS,
+    API_PUBLIC_EVENTS_STREAM,
+    API_PUBLIC_PIPELINE,
+    API_WIZARD_SESSIONS,
     AutoCreateBookRequest,
     BookRunStatus,
     ChapterLockRequest,
@@ -63,6 +70,8 @@ from ..exporter import ExportError
 from ..genres import UnknownGenreError, list_genres
 from ..llm.base import CPAManagementError, LLMConfigurationError, LLMRequestError, QuotaExhaustedError
 from ..llm.cpa_manager import CPAManagementClient
+from ..llm.router import RoleModelRouter
+from ..llm.workbuddy_policy import verify_router_models_against_cpa
 from ..models import ProjectValidationError, SHANGHAI_TZ
 from .auth import (
     AdminAuthManager,
@@ -76,6 +85,8 @@ from .auth import (
     validate_companion_secret,
 )
 from .matrix_scheduler import MatrixScheduler, SchedulerConfigurationError
+from .public_view import get_public_book, get_public_chapter, list_public_books, public_event
+from .wizard import NewBookWizard, WizardConflictError, WizardError
 from .stockpile_db import (
     BookNotFoundError,
     ChapterNotFoundError,
@@ -104,6 +115,18 @@ _RE_BOOK_PROMOTE = re.compile(r"^/api/books/(?P<book_id>[^/]+)/promote$")
 _RE_BOOK_EXTEND = re.compile(r"^/api/books/(?P<book_id>[^/]+)/extend$")
 _RE_BOOK_RESUME = re.compile(r"^/api/books/(?P<book_id>[^/]+)/resume$")
 _RE_CPA_AUTH_FILE_DETAIL = re.compile(r"^/api/cpa/auth-files/(?P<name>[^/]+)$")
+_RE_PUBLIC_BOOK = re.compile(r"^/api/public/books/(?P<book_id>[^/]+)$")
+_RE_PUBLIC_CHAPTER = re.compile(r"^/api/public/books/(?P<book_id>[^/]+)/chapters/(?P<chapter>\d+)$")
+_RE_WIZARD_SESSION = re.compile(r"^/api/wizard/sessions/(?P<session_id>[0-9a-f]{32})$")
+_RE_WIZARD_ACTION = re.compile(r"^/api/wizard/sessions/(?P<session_id>[0-9a-f]{32})/(?P<action>answer|confirm)$")
+
+# Static page routing: "/" is the public studio, "/admin/" the owner console.
+_STATIC_PAGE_ROUTES = {
+    "/": "public.html",
+    "/admin": "index.html",
+    "/admin/": "index.html",
+    "/admin/wizard": "wizard.html",
+}
 
 
 def _extract_multipart_auth_file(content_type: str, body: bytes) -> Tuple[str, bytes]:
@@ -183,7 +206,23 @@ class MatrixHTTPServer(ThreadingHTTPServer):
         self.now_fn = now_fn or (lambda: datetime.now(SHANGHAI_TZ))
         self.telegram_bot = telegram_bot
         self.stop_event = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._serving = False
+        self._closed = False
+        self.wizard = NewBookWizard(
+            db=scheduler.db,
+            provider_fn=self._require_llm_provider,
+            create_book_fn=scheduler.auto_create_book,
+            now_fn=self.now_fn,
+        )
         super().__init__(server_address, MatrixRequestHandler)
+
+    def _require_llm_provider(self) -> Any:
+        if self.scheduler.provider is None:
+            raise SchedulerConfigurationError(
+                "LLM provider/RoleModelRouter is not configured; the wizard cannot propose options."
+            )
+        return self.scheduler.provider
 
     def start_telegram_bot(self) -> Optional[threading.Thread]:
         if self.telegram_bot is None:
@@ -195,19 +234,47 @@ class MatrixHTTPServer(ThreadingHTTPServer):
             self.telegram_bot.stop(timeout=timeout)
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._lifecycle_lock:
+            if self.stop_event.is_set() or self._closed:
+                return
         self.start_telegram_bot()
+        with self._lifecycle_lock:
+            if self.stop_event.is_set() or self._closed:
+                should_serve = False
+            else:
+                self._serving = True
+                should_serve = True
         try:
-            super().serve_forever(poll_interval=poll_interval)
+            if should_serve:
+                super().serve_forever(poll_interval=poll_interval)
         finally:
+            with self._lifecycle_lock:
+                self._serving = False
             self.stop_telegram_bot()
 
     def shutdown_and_close(self) -> None:
-        self.stop_event.set()
-        self.scheduler.event_broker.notify_poll_waiters()
-        self.stop_telegram_bot()
-        self.scheduler.stop_background_loop()
-        self.shutdown()
-        self.server_close()
+        with self._lifecycle_lock:
+            self.stop_event.set()
+            self._closed = True
+            should_shutdown = self._serving
+        try:
+            self.scheduler.event_broker.notify_poll_waiters()
+            self.stop_telegram_bot()
+            self.scheduler.stop_background_loop()
+            if should_shutdown:
+                self.shutdown()
+        finally:
+            try:
+                self.server_close()
+            finally:
+                try:
+                    self.wizard.close()
+                finally:
+                    try:
+                        self.scheduler.close()
+                    finally:
+                        if self.db is not self.scheduler.db:
+                            self.db.close()
 
 
 class MatrixRequestHandler(BaseHTTPRequestHandler):
@@ -317,7 +384,8 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(encoded)
+        if self.command != "HEAD":
+            self.wfile.write(encoded)
 
     def _send_bytes(
         self,
@@ -334,7 +402,8 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _send_error(
         self,
@@ -408,6 +477,9 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._dispatch("GET")
 
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
     def do_POST(self) -> None:
         self._dispatch("POST")
 
@@ -428,13 +500,52 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
 
         try:
-            # Static Web Console assets (served when static_dir exists; T12/T15)
-            if method == "GET" and not path.startswith("/api/"):
-                self._handle_static(path)
+            # Static pages: "/" public studio, "/admin/" owner console, other assets by name
+            if method in ("GET", "HEAD") and not path.startswith("/api/"):
+                self._handle_static(_STATIC_PAGE_ROUTES.get(path, path))
+                return
+
+            # Public read-only studio (no auth, GET/HEAD only, sanitized payloads)
+            if path.startswith("/api/public/"):
+                if method not in ("GET", "HEAD"):
+                    self._send_error(HTTPStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED", "Public API is read-only")
+                    return
+                if path == API_PUBLIC_BOOKS:
+                    self._send_json(HTTPStatus.OK, {"books": list_public_books(self.server.db)})
+                    return
+                if path == API_PUBLIC_PIPELINE:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        self.server.scheduler.get_public_pipeline_snapshot(),
+                    )
+                    return
+                if path == API_PUBLIC_EVENTS_STREAM:
+                    if method == "HEAD":
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            b"",
+                            "text/event-stream; charset=utf-8",
+                            extra_headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                        )
+                        return
+                    self._handle_events_stream(public=True)
+                    return
+                m_pc = _RE_PUBLIC_CHAPTER.match(path)
+                if m_pc:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        get_public_chapter(self.server.db, m_pc.group("book_id"), int(m_pc.group("chapter"))),
+                    )
+                    return
+                m_pb = _RE_PUBLIC_BOOK.match(path)
+                if m_pb:
+                    self._send_json(HTTPStatus.OK, get_public_book(self.server.db, m_pb.group("book_id")))
+                    return
+                self._send_error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Unknown route {method} {path}")
                 return
 
             # Health Check (public, zero secrets)
-            if method == "GET" and path == API_HEALTH:
+            if method in ("GET", "HEAD") and path == API_HEALTH:
                 self._handle_health()
                 return
 
@@ -483,11 +594,51 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
                 self._handle_events_stream()
                 return
 
+            if method == "GET" and path == API_PRODUCTION_KPI:
+                book_q = (query.get("book_id") or [None])[0]
+                self._send_json(HTTPStatus.OK, self.server.db.get_production_kpi(book_q))
+                return
+
+            if path == API_WIZARD_SESSIONS and method == "POST":
+                data = self._parse_json_body(self._read_body_bytes())
+                self._send_json(HTTPStatus.CREATED, self.server.wizard.start(str(data.get("idea") or "")))
+                return
+            m_ws = _RE_WIZARD_SESSION.match(path)
+            if m_ws and method == "GET":
+                self._send_json(HTTPStatus.OK, self.server.wizard.get(m_ws.group("session_id")))
+                return
+            m_wa = _RE_WIZARD_ACTION.match(path)
+            if m_wa and method == "POST":
+                data = self._parse_json_body(self._read_body_bytes())
+                sid = m_wa.group("session_id")
+                if m_wa.group("action") == "answer":
+                    self._send_json(HTTPStatus.OK, self.server.wizard.answer(sid, data))
+                else:
+                    self._send_json(
+                        HTTPStatus.ACCEPTED,
+                        self.server.wizard.confirm_async(sid, pen_name=str(data.get("pen_name") or "")),
+                    )
+                return
+
             if method == "GET" and path == API_GENRES:
                 channel_list = query.get("channel")
                 channel = channel_list[0] if channel_list else None
                 recipes = list_genres(channel=channel)
                 self._send_json(HTTPStatus.OK, {"genres": [r.to_dict() for r in recipes]})
+                return
+
+            if method == "GET" and path == API_MODEL_SWITCHES:
+                book_vals = query.get("book_id")
+                book_filter = book_vals[0].strip() if book_vals and book_vals[0].strip() else None
+                limit_vals = query.get("limit")
+                limit = int(limit_vals[0]) if limit_vals and limit_vals[0].strip().isdigit() else 50
+                events = self.server.db.list_model_switch_events(book_id=book_filter, limit=limit)
+                self._send_json(HTTPStatus.OK, {"events": events})
+                return
+
+            if method == "GET" and path == API_MODEL_QUOTAS:
+                quotas = self.server.scheduler.get_model_quotas()
+                self._send_json(HTTPStatus.OK, {"quotas": quotas})
                 return
 
             if method == "GET" and path == API_BOOKS:
@@ -557,7 +708,15 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
                     if router is not None and hasattr(router, "ledger")
                     else {}
                 )
-                self._send_json(HTTPStatus.OK, {"cpa_usage": cpa_usage, "ledger": local_ledger})
+                model_quotas = self.server.scheduler.get_model_quotas()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "cpa_usage": cpa_usage,
+                        "ledger": local_ledger,
+                        "model_quotas": model_quotas,
+                    },
+                )
                 return
 
             if path == API_CPA_OAUTH:
@@ -603,6 +762,10 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
 
         except BookNotFoundError as exc:
             self._send_error(HTTPStatus.NOT_FOUND, "BOOK_NOT_FOUND", str(exc))
+        except WizardConflictError as exc:
+            self._send_error(HTTPStatus.CONFLICT, "WIZARD_PLANNING_BUSY", str(exc))
+        except WizardError as exc:
+            self._send_error(HTTPStatus.BAD_REQUEST, "WIZARD_ERROR", str(exc))
         except ChapterNotFoundError as exc:
             self._send_error(HTTPStatus.NOT_FOUND, "CHAPTER_NOT_FOUND", str(exc))
         except SequentialLeaseLockError as exc:
@@ -896,6 +1059,8 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
                 self.server.scheduler.event_broker.wait_for_poll_wakeup(
                     remaining, stop_event=self.server.stop_event
                 )
+                if self.server.stop_event.is_set():
+                    break
                 tasks = self.server.db.poll_available_tasks(
                     req.account_id, book_ids=req.book_ids or None
                 )
@@ -1026,7 +1191,7 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(HTTPStatus.OK, res)
 
-    def _handle_events_stream(self) -> None:
+    def _handle_events_stream(self, public: bool = False) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1052,7 +1217,23 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
             while not self.server.stop_event.is_set():
                 try:
                     evt = q.get(timeout=0.5)
-                    frame = evt.to_sse_frame()
+                    if self.server.stop_event.is_set():
+                        break
+                    if public:
+                        titles = {b["book_id"]: b["title"] for b in self.server.db.list_books()}
+                        is_replay = bool(
+                            getattr(
+                                getattr(self.server.scheduler, "pipeline_tracker", None),
+                                "replay_mode",
+                                False,
+                            )
+                        )
+                        pub = public_event(evt, titles, replay=is_replay)
+                        if pub is None:
+                            continue
+                        frame = format_sse_frame(evt.event, pub, event_id=evt.event_id or None)
+                    else:
+                        frame = evt.to_sse_frame()
                     self.wfile.write(frame.encode("utf-8"))
                     self.wfile.flush()
                     last_heartbeat = time.monotonic()
@@ -1090,8 +1271,11 @@ def create_server(
     monotonic_fn: Optional[Callable[[], float]] = None,
     telegram_bot: Optional[Any] = None,
     allow_insecure_loopback_no_auth: Optional[bool] = None,
+    export_only: bool = False,
+    verify_cpa_models: Optional[bool] = None,
+    planner_max_consecutive_same_location: Optional[int] = None,
 ) -> MatrixHTTPServer:
-    """Create and validate a configured MatrixHTTPServer (enforces InsecureBindError)."""
+    """Create and validate a configured MatrixHTTPServer (enforces InsecureBindError & CPA model check)."""
     resolved_token = validate_bind_security(
         host,
         admin_token,
@@ -1099,38 +1283,77 @@ def create_server(
     )
     resolved_secret = validate_companion_secret(resolve_companion_secret(companion_secret))
 
-    if scheduler is None:
-        db = StockpileDB(db_path, now_fn=now_fn)
-        scheduler = MatrixScheduler(
-            db=db,
-            projects_root=projects_root,
-            provider=provider,
-            cpa_client=cpa_client,
-            motif_store=motif_store,
+    router_obj: Optional[RoleModelRouter] = None
+    if isinstance(provider, RoleModelRouter):
+        router_obj = provider
+    elif scheduler is not None and isinstance(scheduler.provider, RoleModelRouter):
+        router_obj = scheduler.provider
+
+    should_verify_models = (
+        bool(verify_cpa_models)
+        if verify_cpa_models is not None
+        else (
+            router_obj is not None
+            and (
+                router_obj.workbuddy_catalog is not None
+                or any(
+                    router_obj.has_role(r)
+                    and bool(
+                        router_obj.get_role_config(r).model_whitelist
+                        or router_obj.get_role_config(r).rotation_models
+                    )
+                    for r in ("planner", "writer", "critic", "polisher")
+                )
+            )
+        )
+    )
+    if should_verify_models:
+        if router_obj is None:
+            raise LLMConfigurationError(
+                "启动自检拒绝启动：已要求核对 CPA /v1/models，但未配置 RoleModelRouter。"
+            )
+        verify_router_models_against_cpa(router_obj, catalog=router_obj.workbuddy_catalog)
+
+    created_db: Optional[StockpileDB] = None
+    try:
+        if scheduler is None:
+            created_db = StockpileDB(db_path, now_fn=now_fn)
+            scheduler = MatrixScheduler(
+                db=created_db,
+                projects_root=projects_root,
+                provider=provider,
+                cpa_client=cpa_client,
+                motif_store=motif_store,
+                now_fn=now_fn,
+                export_only=export_only,
+                planner_max_consecutive_same_location=planner_max_consecutive_same_location,
+            )
+
+        admin_auth = AdminAuthManager(
+            admin_token=resolved_token,
+            monotonic_fn=monotonic_fn,
+            now_fn=now_fn,
+        )
+        companion_auth = CompanionAuthManager(
+            companion_secret=resolved_secret,
             now_fn=now_fn,
         )
 
-    admin_auth = AdminAuthManager(
-        admin_token=resolved_token,
-        monotonic_fn=monotonic_fn,
-        now_fn=now_fn,
-    )
-    companion_auth = CompanionAuthManager(
-        companion_secret=resolved_secret,
-        now_fn=now_fn,
-    )
-
-    return MatrixHTTPServer(
-        (host, int(port)),
-        scheduler=scheduler,
-        admin_auth=admin_auth,
-        companion_auth=companion_auth,
-        cpa_client=cpa_client or scheduler.cpa_client,
-        static_dir=static_dir,
-        sse_heartbeat_sec=sse_heartbeat_sec,
-        now_fn=now_fn,
-        telegram_bot=telegram_bot,
-    )
+        return MatrixHTTPServer(
+            (host, int(port)),
+            scheduler=scheduler,
+            admin_auth=admin_auth,
+            companion_auth=companion_auth,
+            cpa_client=cpa_client or scheduler.cpa_client,
+            static_dir=static_dir,
+            sse_heartbeat_sec=sse_heartbeat_sec,
+            now_fn=now_fn,
+            telegram_bot=telegram_bot,
+        )
+    except Exception:
+        if created_db is not None:
+            created_db.close()
+        raise
 
 
 __all__ = [

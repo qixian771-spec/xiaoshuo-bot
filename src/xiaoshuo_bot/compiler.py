@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple
 
+from .anchor_cooldown import cooling_anchors
 from .genres import GenreRecipe, get_genre
 from .memory import MemoryPyramid
 from .models import NovelProject, ScanReport, SceneOutline, StyleProfile
+from .opening_rules import writer_directives
 from .sanitizers import FICTIONALIZATION_MAP
 from .state import WorldStateManager
 
@@ -32,6 +35,50 @@ _EMOTION_LABELS: Dict[str, str] = {
 }
 
 
+
+def target_chapter_chars(scene: SceneOutline) -> int:
+    """Explicit length target: midpoint of the outline range, rounded down to 100 characters.
+
+    Telling the model only "min~max, stop when events are done" made Gemini 3.8 Flash land at or
+    below the floor (real A/B 2026-11-18: 1033-1926 chars against min 1900). A concrete target
+    pulls drafts into the middle of the allowed range; the hard gate itself is unchanged.
+    """
+    midpoint = (int(scene.min_chars) + int(scene.max_chars)) // 2
+    return max(int(scene.min_chars), (midpoint // 100) * 100)
+
+def _validate_recent_chapter_texts(
+    scene: SceneOutline,
+    recent_chapter_texts: Sequence[str],
+) -> Tuple[str, ...]:
+    if (
+        isinstance(recent_chapter_texts, (str, bytes, bytearray))
+        or not isinstance(recent_chapter_texts, Sequence)
+    ):
+        raise ValueError(
+            "recent_chapter_texts must be a Sequence[str] (not str/bytes), "
+            f"got {type(recent_chapter_texts).__name__}"
+        )
+    validated: List[str] = []
+    for idx, item in enumerate(recent_chapter_texts):
+        if not isinstance(item, str):
+            raise ValueError(
+                f"recent_chapter_texts[{idx}] must be str, got {type(item).__name__}"
+            )
+        validated.append(item)
+
+    chapter = scene.chapter
+    if isinstance(chapter, bool) or not isinstance(chapter, int) or chapter < 1:
+        raise ValueError(f"scene.chapter must be an int >= 1, got {chapter!r}")
+
+    expected_len = 0 if chapter == 1 else min(3, chapter - 1)
+    if len(validated) != expected_len:
+        raise ValueError(
+            f"Chapter {chapter} requires exactly {expected_len} recent_chapter_texts "
+            f"(min(3, chapter - 1)), got {len(validated)}"
+        )
+    return tuple(validated)
+
+
 class PromptCompiler:
     """Compiles dynamic 5D-state, memory-pyramid, and Tomato-track-aware prompts & rewrite instructions."""
 
@@ -49,6 +96,7 @@ class PromptCompiler:
         scene: SceneOutline,
         state: WorldStateManager,
         pov_mode: str,
+        cooling_by_char: Mapping[str, Sequence[str]],
     ) -> str:
         pov_char = self.project.characters[scene.pov_character]
         char_blocks: List[str] = []
@@ -66,7 +114,12 @@ class PromptCompiler:
                 observer = f"“我”（{pov_char.name}）" if pov_mode == "first_person" else pov_char.name
                 pov_tag = f"【外部观察角色（严禁直接进入其内心独白，仅能由{observer}的感官观察其言行）】"
 
-            anchors_str = "；".join(f"{k}时表现为「{v}」" for k, v in c.behavioral_anchors.items()) or "无"
+            cooled_keys = set(cooling_by_char.get(cid, ()))
+            anchor_parts: List[str] = []
+            for k, v in c.behavioral_anchors.items():
+                cool_suffix = "【冷却中：近3章已用，本章禁止使用】" if k in cooled_keys else ""
+                anchor_parts.append(f"{k}时表现为「{v}」{cool_suffix}")
+            anchors_str = "；".join(anchor_parts) or "无"
             ooc_str = "；".join(c.forbidden_ooc) if c.forbidden_ooc else "无"
 
             status_val = c_state.status if c_state else c.initial_status
@@ -261,8 +314,11 @@ class PromptCompiler:
         scene: SceneOutline,
         state: WorldStateManager,
         memory_pyramid: Optional[MemoryPyramid] = None,
+        *,
+        recent_chapter_texts: Sequence[str],
     ) -> Tuple[str, str]:
         """Return (system_prompt, user_prompt) dynamically adapted to project POV, panel policy, 5D state & memory."""
+        validated_recent_texts = _validate_recent_chapter_texts(scene, recent_chapter_texts)
         meta = self.project.meta
         pov_mode = meta.pov_mode
         panel_policy = meta.panel_policy
@@ -271,8 +327,11 @@ class PromptCompiler:
 
         pov_char = self.project.characters[scene.pov_character]
         recipe = self._resolve_genre_recipe()
+        cooling_by_char = cooling_anchors(validated_recent_texts, self.project.characters)
 
-        character_traits = self._format_character_section(scene, state, pov_mode)
+        character_traits = self._format_character_section(
+            scene, state, pov_mode, cooling_by_char=cooling_by_char
+        )
         world_state_5d = self._format_world_state_5d(scene, state)
 
         # Format [Current_Asset_State]
@@ -292,7 +351,9 @@ class PromptCompiler:
         eff_pyramid = memory_pyramid if memory_pyramid is not None else getattr(state, "memory_pyramid", None)
         memory_block = ""
         if eff_pyramid is not None:
-            compiled_mem = eff_pyramid.compile_context(scene)
+            compiled_mem = eff_pyramid.compile_context(
+                scene, current_virtual_day=state.virtual_day
+            )
             if compiled_mem:
                 memory_block = f"### [Memory_Pyramid_L0_L3]\n{compiled_mem}\n\n"
 
@@ -362,10 +423,12 @@ class PromptCompiler:
             )
         tomato_scene_block = ("\n" + "\n".join(tomato_scene_lines)) if tomato_scene_lines else ""
 
+        target_chars = target_chapter_chars(scene)
         scene_outline = (
             f"- **时空坐标**：{scene.location_time}\n"
             f"{pov_scene_line}\n"
-            f"- **目标篇幅区间**：{scene.min_chars}～{scene.max_chars} 汉字（事件写尽即止，严禁注水）"
+            f"- **目标篇幅**：约 {target_chars} 汉字（硬性下限 {scene.min_chars}、上限 {scene.max_chars}；"
+            "字数靠把章纲里每个事件背后的冲突交锋、信息差揭晓、筹码加码与爽感落地写透来达成，最后一个事件写完即停笔，严禁空泛议论、同义动作复读或反复摆弄道具注水）"
             f"{tomato_scene_block}"
             f"{continuity_block}\n"
             f"- **本章核心物理事件序列**：\n{events_formatted}\n"
@@ -424,13 +487,24 @@ class PromptCompiler:
             ch1_hook_rule = (
                 "第 1 章黄金首屏 200 字（前 3 段）严禁天气景物起兴（如清晨/雨夜/月色/微风）与户口本式简历介绍，必须首句即落入具体冲突、危机或核心外挂事件；"
                 if scene.chapter == 1
-                else ""
+                else "每章首屏前 200 字（前 3 段）必须直接切入即时冲突、异常破绽、赌约交锋或上章悬念正面爆发，严禁慢热景物空镜或无意义日常铺垫；"
+            )
+            solo_quote_rule = (
+                "（本章为单人独角戏且禁用面板：每写 200～260 字必须自然穿插一句带双引号“...”的视点人物低声自语/复核、来电短信文字或器物/纸页上的引文，因为纯动作描写无法打断纯旁白计数！）"
+                if (len(scene.active_characters) <= 1 and panel_policy != "allow_system_tag")
+                else "（每 200～260 字须穿插带引号“...”的人物对话或书面引文，纯动作描写不打断纯旁白计数）"
             )
             tomato_sys_constraints = (
-                "\n- **手机竖屏短段呼吸排版**：每段控制在 1～3 句（严禁单段超过 120 字的实心砖头文）；"
-                "连续纯旁白不超过 320 字；禁止连续超过 4 轮无动作或神态描写的“裸对话”；"
-                "保持长短句错落拉高节奏爆发力（Burstiness σ >= 10），严禁全篇句长均等。\n"
-                f"- **爆款追读铁律**：{ch1_hook_rule}"
+                "\n- **手机竖屏短段呼吸排版（严治碎短句分镜体）**：每段控制在 1～3 句（严禁单段超过 120 字的实心砖头文）；"
+                f"连续不含引号的纯旁白绝对不超过 320 字{solo_quote_rule}；"
+                "禁止连续超过 4 轮无动作或神态描写的“裸对话”；"
+                "严禁连续 4 句以上全是 6～12 字的碎片短句（避免分镜脚本感），必须用 25～45 字的因果推进/感官交锋复句铺开信息与压迫感，"
+                "紧接 4～12 字的刀锋短句砸出反转或金句爆点，自然拉高节奏爆发力（Burstiness σ >= 12）。\n"
+                "- **零拖沓与反「给道具做体检」铁律**：同一物件（茶杯、铜钱、罗盘、手机、工具等）在同一场景内严禁无新信息增量地反复拿起、放下、擦拭或摆弄超过 1 次；"
+                "严禁把上一段已经说透的条件、金额、威胁或结论换个说法再复读一遍；"
+                "每写 250～350 字必须落地至少 1 个实质剧情增量（新破绽暴露 / 信息差反转 / 筹码加码 / 当场打脸或利益易手 / 更高阶威胁逼近）。\n"
+                f"- **爆款追读与爽点兑现铁律**：{ch1_hook_rule}"
+                "章中必须清晰写出「轻视/压迫 → 主角亮底牌一针见血反击 → 当场见效（震慑、破局、收益或认知反转）」的爽感闭环，并在反转、金额、金句处留出 1～2 处天然段评吐槽点；"
                 "严禁章末出现“一夜无话/沉沉睡去/圆满解决/期待明天”泄气收尾，必须在强悬念或新冲突露头时断章；"
                 "严禁对死敌或加害者无代价原谅、替加害者求情或大段道德说教（反圣母铁律）。"
             )
@@ -441,7 +515,9 @@ class PromptCompiler:
             "## 1. 生产环境约束 (System Constraints)\n"
             f"{pov_constraint}\n"
             f"{format_constraint}\n"
-            f"- **篇幅**：按章纲执行（控制在 {scene.min_chars}～{scene.max_chars} 字），事件写尽即止，严禁注水。\n"
+            f"- **篇幅**：目标约 {target_chars} 字；低于 {scene.min_chars} 字会被系统直接打回重写，"
+            f"超过 {scene.max_chars} 字同样打回。字数必须靠高密度冲突推进、锋利对话交锋、具体证据/收益兑现与爽点反应写足，"
+            "严禁靠反复摆弄器物（给道具做体检）、同义台词复读、空泛议论或心理独白堆砌注水。\n"
             "- **风格采样**：参考下方的 [Style_Samples] 进行句子呼吸感、器物颗粒度与动作推进模拟。"
             f"{tomato_sys_constraints}"
         )
@@ -452,6 +528,14 @@ class PromptCompiler:
             contract_track=contract_track,
         )
         genre_section_str = f"{compliance_and_genre_block}\n\n" if compliance_and_genre_block else ""
+
+        golden_three_block = ""
+        if is_tomato_track and 1 <= scene.chapter <= 3:
+            directive_lines = "\n".join(f"- {d}" for d in writer_directives(scene.chapter))
+            golden_three_block = (
+                "### 黄金三章硬指标（对标头部书实测）\n"
+                f"{directive_lines}\n\n"
+            )
 
         tomato_task_flow = ""
         if is_tomato_track or scene.beat_type or scene.segment_comment_cue or scene.cliffhanger_hook:
@@ -477,6 +561,7 @@ class PromptCompiler:
             "  - 身体反应套路与网文虚词（如：“不禁一愣”、“微微一愣”、“心中一紧”、“心头一震”、“眸光微闪”、“瞳孔微缩”、“眼底闪过一丝”、“嘴角勾起一抹”、“倒吸一口凉气”、“苦笑一声”、“喃喃自语”、独立副词“不禁”，以及“三分薄凉”、“空气仿佛凝固”、“微不可察地”、“犹如实质般的杀意”、“声音淬了冰”、“大提琴般的嗓音”、“神色晦暗不明”）。\n"
             "  - 结构化对称与廉价路人震惊（如：“不是A，而是B”、“并非A，而是B”、“与其说是A，不如说是B”、“是……，是……，是……”三连排比、“没有……，没有……，只有……”；禁止高频堆砌“全场鸦雀无声/一片哗然/恐怖如斯”）。\n"
             "- **强制检查**：写完后，全文扫描是否出现上述禁用表达、过期称谓、死人施动、余额透支或违规地名机构。命中任意 CRITICAL 项，视为生产事故，自动触发重写。\n\n"
+            f"{golden_three_block}"
             "## 4. 任务执行流 (Task Flow)\n"
             "- 场景推进：必须基于当前的 [Scene_Context] 进行物理动作与对话推进，严格遵守 [Current_Asset_State] 中物件的物理位置与损耗状态，以及 [World_State_5D] 中的余额、伤势与倒计时约束。\n"
             "- 逻辑一致性：对话与微动作必须符合 [Character_Identity_Anchor] 的性格档案与最新关系，严禁角色 OOC 或使用已作废称谓。\n"
@@ -499,10 +584,15 @@ class PromptCompiler:
         draft_text: str,
         report: ScanReport,
         memory_pyramid: Optional[MemoryPyramid] = None,
+        *,
+        recent_chapter_texts: Sequence[str],
     ) -> Tuple[str, str]:
         """Compile a deterministic surgical rewrite prompt when AI-TIC-CHECK detects a production incident."""
         base_sys, base_user = self.compile_scene_prompt(
-            scene, state, memory_pyramid=memory_pyramid
+            scene,
+            state,
+            memory_pyramid=memory_pyramid,
+            recent_chapter_texts=recent_chapter_texts,
         )
 
         violation_lines: List[str] = []
@@ -513,6 +603,68 @@ class PromptCompiler:
                 f"   - 整改要求：{v.fix_hint}"
             )
         violations_block = "\n".join(violation_lines)
+
+        length_gap_block = ""
+        if any(v.rule_id == "LEN_001" for v in report.violations):
+            target_chars = target_chapter_chars(scene)
+            shortfall = scene.min_chars - report.char_count
+            event_lines = "\n".join(f"   {i}. {e}" for i, e in enumerate(scene.events, start=1))
+            if shortfall <= 220:
+                add_lo = shortfall + 25
+                add_hi = max(add_lo + 30, min(scene.max_chars - report.char_count - 30, shortfall + 120))
+                length_gap_block += (
+                    "### 篇幅缺口（轻量精准补足，严禁大改扩写过头触发超限！）\n"
+                    f"上一版只有 {report.char_count} 字，比硬性下限 {scene.min_chars} 字还少 {shortfall} 字。"
+                    f"本次必须写到约 {target_chars} 字（安全区间 {scene.min_chars}～{scene.max_chars} 字）。\n"
+                    f"做法：请**原样保留上版绝大多数合格段落**，仅在 2～3 处关键对白交锋或现场反应段里**净增约 {add_lo}～{add_hi} 字**；"
+                    f"切勿大幅重写或过度扩写导致超过 {scene.max_chars} 字引起反复震荡！\n"
+                    "严禁用反复摆弄道具、重复前段已说过的话、空泛议论或心理独白注水。\n"
+                    f"{event_lines}\n\n"
+                )
+            else:
+                length_gap_block += (
+                    "### 篇幅缺口（本次重写的首要任务）\n"
+                    f"上一版只有 {report.char_count} 字，比硬性下限 {scene.min_chars} 字还少 {shortfall} 字。"
+                    f"本次必须写到约 {target_chars} 字（严禁超过 {scene.max_chars} 字）。\n"
+                    "做法：保留上一版里已经合格的段落，不得删减；逐个把下面的章纲事件展开写透——"
+                    "优先补足人物立场博弈、锋利对话交锋、证据/底牌亮出后的当场反应与利益兑现（长短句错落）；"
+                    "严禁用反复摆弄道具、重复前段已说过的话、空泛议论或心理独白注水。\n"
+                    f"{event_lines}\n\n"
+                )
+        if any(v.rule_id == "LEN_002" for v in report.violations):
+            target_chars = target_chapter_chars(scene)
+            excess = report.char_count - scene.max_chars
+            if excess <= 280:
+                trim_lo = excess + 25
+                trim_hi = max(trim_lo + 30, min(report.char_count - scene.min_chars - 30, excess + 120))
+                length_gap_block += (
+                    "### 篇幅超限裁剪（轻量精准微裁，严禁大删过头跌破下限！）\n"
+                    f"上一版共 {report.char_count} 字，仅超出硬性上限 {scene.max_chars} 字共 {excess} 字（安全区间 {scene.min_chars}～{scene.max_chars} 字）。\n"
+                    f"本次请**完整保留所有核心剧情段落、全部必保伏笔关键词与引号对话**，仅精准删减 2～3 处冗余修饰/重复短句**净减约 {trim_lo}～{trim_hi} 字**（使终稿稳落在约 {target_chars} 字）；"
+                    f"切勿大段删减导致跌破 {scene.min_chars} 字引起反复震荡！\n\n"
+                )
+            else:
+                trim_target = max(excess + 40, report.char_count - target_chars)
+                length_gap_block += (
+                    "### 篇幅超限裁剪（本次重写的首要任务）\n"
+                    f"上一版共 {report.char_count} 字，超出硬性上限 {scene.max_chars} 字共 {excess} 字。"
+                    f"本次必须压缩到约 {target_chars} 字（安全区间 {scene.min_chars}～{scene.max_chars} 字，建议净删减约 {trim_target} 字）。\n"
+                    "做法：完整保留所有章纲核心事件、全部必保伏笔关键词以及用于打断纯旁白墙的引号句；"
+                    "精准删减重复环境铺陈、冗余修饰词与重复动作，严禁删减过度导致跌破下限。\n\n"
+                )
+        if any(v.rule_id == "RHYTHM_NARRATION_WALL" for v in report.violations):
+            solo_hint = (
+                "当前为单人独角戏，可通过主角低声自语/复核发现（如“外层新油，内层旧垢。”）、手机来电/短信屏幕引文、账本/刻字引文自然带出双引号。"
+                if len(scene.active_characters) <= 1
+                else "可在该区间中段穿插简短带引号“...”的人物对白、追问或书面/器物引文。"
+            )
+            length_gap_block += (
+                "### 纯旁白墙切分指引（RHYTHM_NARRATION_WALL）\n"
+                "门禁只把包含双引号“...”/「...」（或允许的系统面板【...】）的段落视为打断纯旁白墙；"
+                "纯动作或景物描写即使再短也不会清零连续纯旁白字数！\n"
+                f"做法：把违规段落区间按每 200～260 字切开，在中间自然嵌入简短引号句。{solo_hint}"
+                f"同时注意维持全文总字数在 {scene.min_chars}～{scene.max_chars} 字区间内。\n\n"
+            )
 
         if self.project.meta.panel_policy == "allow_system_tag":
             tail_instruction = (
@@ -532,6 +684,7 @@ class PromptCompiler:
             f"上一版草稿触发了 {len(report.violations)} 项生产门禁违规，已被拦截打回！\n"
             "请在不改变章纲事件推进、人物行为锚点、器物物理状态、五维世界状态与伏笔细节的前提下，"
             "彻底消除以下全部违规项，并通篇复查确保不引入新的禁用词、对称句式或节奏违规：\n\n"
+            f"{length_gap_block}"
             f"### 违规清单\n{violations_block}\n\n"
             f"### 被拦截的原草稿（共 {report.char_count} 字）\n"
             f"{draft_text}\n\n"
