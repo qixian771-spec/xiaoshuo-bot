@@ -67,6 +67,7 @@ from xiaoshuo_bot.llm import RoleEndpointConfig, RoleModelRouter, UsageBudgetLed
 from xiaoshuo_bot.loader import load_project
 from xiaoshuo_bot.models import ChapterArtifact, SHANGHAI_TZ
 from xiaoshuo_bot.planner import AutoNovelPlanner
+from xiaoshuo_bot.story_facts import StoryFactLedger
 from xiaoshuo_bot.reporter import generate_html_dashboard, generate_sharded_html_dashboards
 from xiaoshuo_bot.transcreator import (
     WebnovelTranscreator,
@@ -923,6 +924,7 @@ class TestE2EMatrixEngine(unittest.TestCase):
                     book_dir,
                     snapshot_path=out_dir / "snapshots" / "chapter_0001_after.json",
                     batch_size=2,
+                    fact_ledger=StoryFactLedger(last_chapter=2),
                 )
                 self.assertEqual((ext_res.start_chapter, ext_res.end_chapter), (16, 17))
                 self.assertEqual(len(ext_res.project.scenes), 17)

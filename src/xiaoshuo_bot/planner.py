@@ -45,6 +45,12 @@ from .plagiarism_guard import (
     PlagiarismViolationError,
 )
 from .sanitizers import InvalidTweetAliasError, validate_tweet_alias
+from .story_facts import (
+    StoryFactLedger,
+    check_outline_scenes_against_ledger,
+    load_fact_snapshot,
+    written_chapter_numbers,
+)
 
 
 class PlannerError(RuntimeError):
@@ -1448,6 +1454,31 @@ def _format_prior_scene_summaries(
     return "\n".join(tail) if tail else "无"
 
 
+def _format_prior_summaries_with_facts(
+    ledger: StoryFactLedger,
+    existing_scenes: Sequence[Any],
+    generated_scenes: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = 12,
+) -> str:
+    """Recent chapters: written ones from the prose facts, the rest from their outlines."""
+    combined: List[str] = []
+    for ch, summary in sorted(ledger.summaries.items()):
+        combined.append(f"- 第{ch}章（已写，正文事实）：{summary}")
+    for sc in existing_scenes:
+        if sc.chapter <= ledger.last_chapter:
+            continue
+        ev = "；".join(str(e) for e in (getattr(sc, "events", None) or [])[:2])
+        title = getattr(sc, "public_title", "") or getattr(sc, "internal_title", "")
+        combined.append(f"- 第{sc.chapter}章《{title}》（已排未写，章纲）：{ev}")
+    for sd in generated_scenes:
+        ev = "；".join(str(e) for e in (sd.get("events") or [])[:2])
+        title = str(sd.get("public_title") or sd.get("internal_title") or "")
+        combined.append(f"- 第{sd.get('chapter')}章《{title}》（本次新排，章纲）：{ev}")
+    tail = combined[-max_items:]
+    return "\n".join(tail) if tail else "无"
+
+
 def _normalize_scale_rules_map(
     scale_rules: Optional[Sequence[Mapping[str, Any] | ScaleRule]],
 ) -> Tuple[Dict[str, Tuple[str, Optional[float]]], List[str]]:
@@ -2839,11 +2870,18 @@ class AutoNovelPlanner:
         snapshot_path: Optional[str | Path] = None,
         optimization_report: Optional[OptimizationReport] = None,
         directives: Optional[Sequence[OutlineAdjustmentDirective]] = None,
-        batch_size: int = 15,
+        batch_size: int = 5,
         map_change_interval: int = 60,
         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        fact_ledger: Optional[StoryFactLedger] = None,
+        fact_snapshots_dir: Optional[str | Path] = None,
     ) -> VolumeExtensionResult:
-        """Staged rolling continuation (<=10 chapters/batch) with full error collection & retry."""
+        """Staged rolling continuation (<=10 chapters/batch) with full error collection & retry.
+
+        The outline continues from what the written prose established (the story-fact
+        ledger), not from the earlier outline. A book that has written chapters but no
+        fact ledger stops with ``FactLedgerError`` pointing at ``facts-backfill``.
+        """
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if map_change_interval < 10:
@@ -2870,6 +2908,27 @@ class AutoNovelPlanner:
 
         max_scene_ch = max(s.chapter for s in project.scenes)
         snap_ch = effective_snapshot.current_chapter if effective_snapshot is not None else 0
+
+        written_nums = written_chapter_numbers(root / "output" / "chapters")
+        written_ch = max(snap_ch, written_nums[-1] if written_nums else 0)
+        if fact_ledger is None:
+            if written_ch > 0:
+                if fact_snapshots_dir is not None:
+                    facts_dir = Path(fact_snapshots_dir)
+                elif snapshot_path is not None:
+                    facts_dir = Path(snapshot_path).parent
+                else:
+                    facts_dir = root / "output" / "snapshots"
+                fact_ledger, _ = load_fact_snapshot(facts_dir, written_ch)
+            else:
+                fact_ledger = StoryFactLedger()
+        elif fact_ledger.last_chapter != written_ch:
+            raise PlannerError(
+                f"fact_ledger is at chapter {fact_ledger.last_chapter}, but the book has written "
+                f"chapters up to {written_ch}."
+            )
+        established_facts_block = fact_ledger.format_for_prompt(max_summaries=8)
+        char_id_to_name = {cid: c.name for cid, c in project.characters.items()}
         start_chapter = max(max_scene_ch, project.meta.max_published_chapter, snap_ch) + 1
         end_chapter = start_chapter + batch_size - 1
 
@@ -2993,7 +3052,9 @@ class AutoNovelPlanner:
                     }
                 )
 
-            prior_summary = _format_prior_scene_summaries(existing_ordered, normalized_new_scenes)
+            prior_summary = _format_prior_summaries_with_facts(
+                fact_ledger, existing_ordered, normalized_new_scenes
+            )
             prior_open_exps = _collect_open_expectations(
                 list(existing_ordered) + list(normalized_new_scenes),
                 snapshot=effective_snapshot,
@@ -3065,8 +3126,12 @@ class AutoNovelPlanner:
                     f"进入本批前的账本余额（任何支出后余额绝对不得小于 0，否则触发 STATE_OVERDRAFT 拦截）: {_format_balances_summary(prior_balances)}\n"
                     f"本批到期必须核销的期待感承诺:\n{due_exp_block}\n"
                     f"本批到期必须回收的伏笔（必须在对应章 events 落实并体现必含关键词）:\n{due_fs_block}\n"
-                    f"百章总纲中本批章号主线指引（人物 id 仍须严格使用上方已有 id）:\n{master_outline_slice}\n"
-                    f"前序章节梗概:\n{prior_summary}\n"
+                    f"【已确立事实（来自已写正文，必须服从；与总纲或旧章纲冲突时一律以这里为准）】\n{established_facts_block}\n"
+                    f"【续纲硬规则】① 在押/死亡/失踪的人物不得出现在 active_characters 或当视角，除非该章 events 写明此人被释放/逃脱/归来的经过；"
+                    f"② 已揭晓的秘密严禁再当成新发现揭一次，只能拿来用；③ 尚未回应的钩子要在后续章节接住，紧迫钩子下一章必须接；"
+                    f"④ 正文里已经发生过的事不得重演。\n"
+                    f"百章总纲中本批章号主线指引（只作方向参考：其中已经在正文发生过的不要重演，与已确立事实冲突的以事实为准；人物 id 仍须严格使用上方已有 id）:\n{master_outline_slice}\n"
+                    f"前序章节梗概（已写章节取自正文事实，未写章节取自章纲）:\n{prior_summary}\n"
                     f"章评舆情调优指令（必须严格注入第 {start_chapter} 章及之后，严禁触碰 <={project.meta.max_published_chapter} 的已发章节）:\n"
                     f"{directives_text or '无'}\n"
                     f"{map_instruction}\n"
@@ -3134,6 +3199,19 @@ class AutoNovelPlanner:
                     prior_balances=prior_balances,
                 )
                 batch_errors.extend(scene_errs)
+                if isinstance(raw_scenes, list):
+                    planned = [
+                        *normalized_new_scenes,
+                        *sorted(
+                            (sc for sc in raw_scenes if isinstance(sc, Mapping) and _is_strict_int(sc.get("chapter"))),
+                            key=lambda sc: int(sc["chapter"]),
+                        ),
+                    ]
+                    batch_errors.extend(
+                        check_outline_scenes_against_ledger(
+                            planned, fact_ledger, char_id_to_name, report_range=(b_start, b_end)
+                        )
+                    )
 
                 if isinstance(raw_scenes, list):
                     for sc in raw_scenes:

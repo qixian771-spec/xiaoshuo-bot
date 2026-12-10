@@ -969,7 +969,7 @@ class MatrixRequestHandler(BaseHTTPRequestHandler):
             data = self._parse_json_body(self._read_body_bytes())
             res = self.server.scheduler.extend_book_volume(
                 bid,
-                batch_size=int(data.get("batch_size", 15)),
+                batch_size=int(data.get("batch_size", 5)),
                 finale=bool(data.get("finale", False)),
                 num_chapters=int(data.get("num_chapters", 10)),
             )

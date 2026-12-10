@@ -32,7 +32,10 @@ from xiaoshuo_bot.story_facts import (  # noqa: E402
     fact_snapshot_path,
     invalidate_fact_snapshots_after,
     load_fact_snapshot,
+    backfill_story_facts,
+    check_outline_scenes_against_ledger,
     parse_chapter_facts_payload,
+    save_fact_snapshot,
 )
 
 
@@ -353,6 +356,15 @@ class TestLedgerChecks(unittest.TestCase):
         mention_only = _ch2(revealed_secrets=[{"key": "潘的身份", "content": "大家都知道他是潘怀安", "first_time": False}])
         self.assertEqual(check_facts_against_ledger(mention_only, _ledger_after_ch1()), [])
 
+    def test_transfer_must_start_from_previous_holder(self) -> None:
+        # Cloud trial ch4: the item showed up in another person's hands; the extractor marked it
+        # "transferred" but the hand-over it described never started from the real holder.
+        jumped = _ch2(items=[{"name": "玄铁令牌", "holder": "路人", "transferred": True, "transfer_detail": "路人把它放到桌上"}])
+        ids = [v.rule_id for v in check_facts_against_ledger(jumped, _ledger_after_ch1())]
+        self.assertEqual(ids, ["FACT_ITEM_HOLDER"])
+        handed = _ch2(items=[{"name": "玄铁令牌", "holder": "路人", "transferred": True, "transfer_detail": "陈屿把它交给路人"}])
+        self.assertEqual(check_facts_against_ledger(handed, _ledger_after_ch1()), [])
+
     def test_engine_rejects_ledger_conflict_then_accepts(self) -> None:
         proj = _project(scenes=[_scene(1), _scene(2)], max_rewrite_retries=1)
         writer = _ScriptedProvider([_text(GOOD_TEXT)])
@@ -469,6 +481,203 @@ class TestWriterContext(unittest.TestCase):
             self.assertIn("[Established_Facts]", first)
             self.assertIn("尚无已写章节", first)
             self.assertIn("第2章核心事件", first)
+
+
+class TestOutlineAgainstLedger(unittest.TestCase):
+    CHAR_NAMES = {"hero": "陈屿", "pan": "潘怀安"}
+
+    def _scene(self, ch: int, *, active: List[str], events: List[str]) -> Dict[str, Any]:
+        return {"chapter": ch, "pov_character": "hero", "active_characters": active, "events": events}
+
+    def test_detained_character_needs_release_in_events(self) -> None:
+        ledger = _ledger_after_ch1()
+        errs = check_outline_scenes_against_ledger(
+            [self._scene(2, active=["hero", "pan"], events=["潘怀安在夜市拦住陈屿"])],
+            ledger, self.CHAR_NAMES, report_range=(2, 2),
+        )
+        self.assertEqual(len(errs), 1)
+        self.assertIn("潘怀安", errs[0])
+        self.assertIn("在押", errs[0])
+        released = [
+            self._scene(2, active=["hero", "pan"], events=["潘怀安取保候审被放出来，在夜市拦住陈屿"]),
+            self._scene(3, active=["hero", "pan"], events=["潘怀安约陈屿喝茶"]),
+        ]
+        self.assertEqual(
+            check_outline_scenes_against_ledger(released, ledger, self.CHAR_NAMES, report_range=(2, 3)), []
+        )
+
+    def test_release_in_earlier_batch_carries_forward_and_range_limits_reports(self) -> None:
+        ledger = _ledger_after_ch1()
+        scenes = [
+            self._scene(2, active=["hero"], events=["潘怀安被保释"]),
+            self._scene(3, active=["hero", "pan"], events=["两人对峙"]),
+        ]
+        self.assertEqual(check_outline_scenes_against_ledger(scenes, ledger, self.CHAR_NAMES, report_range=(3, 3)), [])
+        not_released = [self._scene(2, active=["hero", "pan"], events=["两人对峙"]), self._scene(3, active=["hero"], events=["x"])]
+        self.assertEqual(
+            check_outline_scenes_against_ledger(not_released, ledger, self.CHAR_NAMES, report_range=(3, 3)), []
+        )
+
+    def test_revealed_secret_may_not_be_revealed_again(self) -> None:
+        ledger = _ledger_after_ch1()
+        errs = check_outline_scenes_against_ledger(
+            [self._scene(2, active=["hero"], events=["陈屿终于揭开潘的身份：他是通缉犯"])],
+            ledger, self.CHAR_NAMES, report_range=(2, 2),
+        )
+        self.assertEqual(len(errs), 1)
+        self.assertIn("潘的身份", errs[0])
+        uses = check_outline_scenes_against_ledger(
+            [self._scene(2, active=["hero"], events=["陈屿拿潘的身份去要挟他的同伙"])],
+            ledger, self.CHAR_NAMES, report_range=(2, 2),
+        )
+        self.assertEqual(uses, [])
+
+
+class TestExtendVolumeReadsFactLedger(unittest.TestCase):
+    """Card D: the rolling outline continues from the written prose, not from the old outline."""
+
+    def _setup(self, tmp: Path) -> Path:
+        from test_staged_planner import TestStagedExtendAndFinalePlanner as T
+
+        proj_dir = T._create_vol1_project(tmp / "ledger_ext_book", num_chapters=60)
+        chapters = proj_dir / "output" / "chapters"
+        chapters.mkdir(parents=True)
+        for ch in (1, 2):
+            (chapters / f"chapter_{ch:04d}.txt").write_text(GOOD_TEXT, encoding="utf-8")
+        return proj_dir
+
+    def test_written_book_without_ledger_stops_with_backfill_hint(self) -> None:
+        from xiaoshuo_bot.planner import AutoNovelPlanner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = self._setup(Path(tmp))
+            planner = AutoNovelPlanner(_ScriptedProvider([]))
+            with self.assertRaises(FactLedgerError) as ctx:
+                planner.extend_volume(proj_dir, batch_size=2)
+            self.assertIn("facts-backfill", str(ctx.exception))
+
+    def test_prompt_carries_facts_and_outline_is_checked_against_them(self) -> None:
+        from test_staged_planner import TestStagedExtendAndFinalePlanner as T
+        from xiaoshuo_bot.planner import AutoNovelPlanner
+
+        ch1 = parse_chapter_facts_payload(
+            facts_payload(
+                characters=[
+                    {"name": "许明远", "status": "free", "location": "交易所", "acted": True, "status_change": ""},
+                    {"name": "赵志强", "status": "detained", "location": "看守所", "acted": True, "status_change": "被带走"},
+                ],
+                items=[],
+                open_hooks=[],
+                revealed_secrets=[{"key": "黑账", "content": "赵志强做了三年黑账", "first_time": True}],
+                summary="正文第一章：赵志强被带走。",
+            ),
+            chapter=1,
+            context="t",
+        )
+        ch2 = parse_chapter_facts_payload(
+            facts_payload(characters=[], items=[], open_hooks=[], summary="正文第二章：许明远接手清算。"),
+            chapter=2,
+            context="t",
+        )
+        ledger = StoryFactLedger().apply(ch1).apply(ch2)
+
+        def _payload(req: LLMRequest, bad: bool) -> LLMResponse:
+            meta = dict(req.metadata or {})
+            scenes = [T._make_scene(ch, volume=int(meta["target_volume"])) for ch in range(int(meta["start_chapter"]), int(meta["end_chapter"]) + 1)]
+            if not bad:
+                for sc in scenes:
+                    sc["active_characters"] = ["mc"]
+            else:
+                scenes[0]["events"] = ["许明远终于揭开黑账真相"]
+            payload: Dict[str, Any] = {
+                "scenes": scenes,
+                "map_name": "京州国际金融交易所",
+                "location_id": "jingzhou_exchange",
+                "soft_identity_reboot": "以独立清算顾问身份空降京州总行",
+                "volume_cap_locks": [{"ledger_key": "cash", "volume": int(meta["target_volume"]), "max_value": 5_000_000_000.0, "unit": "元"}],
+            }
+            return LLMResponse(request_id=req.request_id, content=json.dumps(payload, ensure_ascii=False), model="f", provider="f")
+
+        provider = _ScriptedProvider([lambda r: _payload(r, True), lambda r: _payload(r, False)])
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_dir = self._setup(Path(tmp))
+            save_fact_snapshot(proj_dir / "output" / "snapshots", ledger, ch2)
+            res = AutoNovelPlanner(provider).extend_volume(proj_dir, batch_size=2)
+            self.assertEqual((res.start_chapter, res.end_chapter), (61, 62))
+            first, second = provider.requests
+            self.assertIn("已确立事实", first.user_prompt)
+            self.assertIn("赵志强：在押", first.user_prompt)
+            self.assertIn("严禁当成新发现再揭", first.user_prompt)
+            self.assertIn("· 第2章：正文第二章：许明远接手清算。", first.user_prompt)
+            self.assertIn("只作方向参考", first.user_prompt)
+            self.assertIn("赵志强（rival）自第1章起在押", second.user_prompt)
+            self.assertIn("[黑账]", second.user_prompt)
+
+
+class TestPriorSummaries(unittest.TestCase):
+    def test_written_chapters_use_prose_facts_not_outline(self) -> None:
+        from types import SimpleNamespace
+
+        from xiaoshuo_bot.planner import _format_prior_summaries_with_facts
+
+        ledger = StoryFactLedger(last_chapter=2, summaries={1: "正文一", 2: "正文二"})
+        existing = [
+            SimpleNamespace(chapter=ch, events=[f"章纲{ch}"], public_title=f"题{ch}", internal_title="")
+            for ch in (1, 2, 3)
+        ]
+        out = _format_prior_summaries_with_facts(ledger, existing, [{"chapter": 4, "events": ["新排"], "public_title": "题4"}])
+        self.assertEqual(
+            out.splitlines(),
+            [
+                "- 第1章（已写，正文事实）：正文一",
+                "- 第2章（已写，正文事实）：正文二",
+                "- 第3章《题3》（已排未写，章纲）：章纲3",
+                "- 第4章《题4》（本次新排，章纲）：新排",
+            ],
+        )
+
+
+class TestBackfill(unittest.TestCase):
+    def test_backfill_is_sequential_and_resumes(self) -> None:
+        proj = _project()
+        calls: List[int] = []
+
+        def _resp(req: LLMRequest) -> LLMResponse:
+            calls.append(req.chapter)
+            return LLMResponse(
+                request_id=req.request_id,
+                content=json.dumps(facts_payload(open_hooks=[], summary=f"第{req.chapter}章正文事实"), ensure_ascii=False),
+                model="f",
+                provider="f",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chapters = Path(tmp) / "chapters"
+            snaps = Path(tmp) / "snapshots"
+            chapters.mkdir()
+            for ch in (1, 2, 3):
+                (chapters / f"chapter_{ch:04d}.txt").write_text(GOOD_TEXT, encoding="utf-8")
+            res = backfill_story_facts(
+                proj, FactExtractor(_ScriptedProvider([_resp] * 2)), chapters_dir=chapters, snapshots_dir=snaps, to_chapter=2
+            )
+            self.assertEqual((res.first_chapter, res.last_chapter, res.chapters_extracted), (1, 2, 2))
+            res2 = backfill_story_facts(proj, FactExtractor(_ScriptedProvider([_resp])), chapters_dir=chapters, snapshots_dir=snaps)
+            self.assertEqual((res2.first_chapter, res2.last_chapter), (3, 3))
+            self.assertEqual(calls, [1, 2, 3])
+            ledger, facts = load_fact_snapshot(snaps, 3)
+            self.assertEqual(ledger.summaries[3], "第3章正文事实")
+            self.assertTrue(fact_snapshot_path(snaps, 0).is_file())
+
+    def test_backfill_refuses_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chapters = Path(tmp) / "chapters"
+            chapters.mkdir()
+            for ch in (1, 3):
+                (chapters / f"chapter_{ch:04d}.txt").write_text(GOOD_TEXT, encoding="utf-8")
+            with self.assertRaises(FactLedgerError):
+                backfill_story_facts(
+                    _project(), FactExtractor(_ScriptedProvider([])), chapters_dir=chapters, snapshots_dir=Path(tmp) / "s"
+                )
 
 
 if __name__ == "__main__":

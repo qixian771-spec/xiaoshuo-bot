@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fact_stub import with_offline_facts  # noqa: E402
+from xiaoshuo_bot.story_facts import FactLedgerError, StoryFactLedger, save_fact_snapshot  # noqa: E402
 from xiaoshuo_bot.contracts import (
     ALL_API_ROUTES,
     API_BOOKS,
@@ -1619,6 +1620,11 @@ class TestServerStockpileAndScheduler(unittest.TestCase):
                 self.assertIsNotNone(latest_snap)
                 self.assertEqual(latest_snap.name, "chapter_0100_after.json")
 
+                # A book with written chapters but no story-fact ledger must stop with a clear hint.
+                with self.assertRaises(FactLedgerError) as ctx:
+                    srv.scheduler.extend_book_volume("snap_book", batch_size=2)
+                self.assertIn("facts-backfill", str(ctx.exception))
+                save_fact_snapshot(snaps_dir, StoryFactLedger(last_chapter=100), None)
                 ext_res = srv.scheduler.extend_book_volume("snap_book", batch_size=2)
                 self.assertEqual(ext_res["start_chapter"], 101)
                 self.assertEqual(ext_res["end_chapter"], 102)

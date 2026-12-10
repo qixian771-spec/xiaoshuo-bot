@@ -1547,7 +1547,7 @@ class MatrixScheduler:
         self,
         book_id: str,
         *,
-        batch_size: int = 15,
+        batch_size: int = 5,
         finale: bool = False,
         num_chapters: int = 10,
     ) -> Dict[str, Any]:

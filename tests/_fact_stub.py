@@ -50,7 +50,11 @@ def offline_chapter_facts(engine: NovelGenerationEngine, scene: SceneOutline, te
         if asset is None or not am.holder:
             continue
         holder = engine.project.characters[am.holder].name if am.holder in engine.project.characters else am.holder
-        items.append({"name": asset.name, "holder": holder, "transferred": True, "transfer_detail": "按章纲易手"})
+        prev_item = engine.fact_ledger.items.get(asset.name)
+        giver = str(prev_item.get("holder", "")) if prev_item else asset.holder
+        items.append(
+            {"name": asset.name, "holder": holder, "transferred": True, "transfer_detail": f"按章纲由{giver}交到{holder}手里"}
+        )
     day = scene.chapter
     payload = {
         "start_clock": {"day": day, "time": ""},

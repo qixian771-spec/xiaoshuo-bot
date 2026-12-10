@@ -19,7 +19,7 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .llm.base import LLMProvider, LLMRequest, LLMResponse
-from .models import NovelProject, SceneOutline, Violation
+from .models import NovelProject, SceneOutline, Violation, resolve_chapter_path
 
 
 FACT_CHAR_STATUSES: Tuple[str, ...] = ("free", "detained", "injured", "dead", "missing")
@@ -816,7 +816,12 @@ def check_facts_against_ledger(
 
     for it in facts.items:
         prev_item = ledger.items.get(it.name)
-        if prev_item is None or prev_item.get("holder") == it.holder or it.transferred:
+        if prev_item is None or prev_item.get("holder") == it.holder:
+            continue
+        prev_holder = str(prev_item.get("holder", ""))
+        # A transfer only explains the change when it starts from the previous holder;
+        # otherwise the item jumped hands off-page (seen in the cloud trial, chapter 4).
+        if it.transferred and prev_holder and prev_holder in it.transfer_detail:
             continue
         violations.append(
             _violation(
@@ -869,3 +874,194 @@ def check_facts_against_ledger(
             )
         )
     return violations
+
+
+# ---------------------------------------------------------------------------
+# Planner side: outline scenes checked against the ledger
+# ---------------------------------------------------------------------------
+
+
+_REVEAL_WORDS = (
+    "揭开", "揭晓", "揭穿", "揭露", "揭破", "曝光", "得知", "发现", "识破", "认出",
+    "真相", "原来", "竟是", "竟然是", "才知道", "终于知道", "暴露",
+)
+_UNAVAILABLE_STATUSES = ("detained", "dead", "missing")
+
+
+def check_outline_scenes_against_ledger(
+    scenes: Sequence[Mapping[str, Any]],
+    ledger: StoryFactLedger,
+    char_names: Mapping[str, str],
+    *,
+    report_range: Tuple[int, int],
+) -> List[str]:
+    """Check planned scene dicts against what the written prose has established.
+
+    ``scenes`` are the new outline scenes in chapter order (earlier batches of the same
+    extension first, so a release written there carries into later chapters). Errors are
+    reported only for chapters inside ``report_range``.
+
+    - A character the prose left detained, dead or missing may not be in ``active_characters``
+      (or be the POV) unless an event of that chapter or an earlier new chapter names them
+      together with a release word.
+    - An event may not reveal a secret the prose already revealed (secret key + reveal word).
+    """
+    errors: List[str] = []
+    lo, hi = report_range
+    unavailable: Dict[str, Tuple[str, int]] = {
+        name: (c.status, c.since_chapter)
+        for name, c in ledger.characters.items()
+        if c.status in _UNAVAILABLE_STATUSES
+    }
+    for sc in scenes:
+        ch = sc.get("chapter")
+        if not isinstance(ch, int) or isinstance(ch, bool):
+            continue
+        events = [str(e) for e in (sc.get("events") or [])]
+        # Releases written in this chapter's events free the character from here on.
+        for name in list(unavailable):
+            ids = [cid for cid, n in char_names.items() if n == name]
+            mentions = [name, *ids]
+            if any(any(m in ev for m in mentions) and any(w in ev for w in _RELEASE_WORDS) for ev in events):
+                unavailable.pop(name)
+        if not lo <= ch <= hi:
+            continue
+        present_ids: List[str] = []
+        pov = str(sc.get("pov_character") or "").strip()
+        if pov:
+            present_ids.append(pov)
+        present_ids.extend(str(c).strip() for c in (sc.get("active_characters") or []) if str(c).strip())
+        seen: set[str] = set()
+        for cid in present_ids:
+            name = char_names.get(cid, cid)
+            if name in seen or name not in unavailable:
+                continue
+            seen.add(name)
+            status, since = unavailable[name]
+            errors.append(
+                f"第{ch}章：{name}（{cid}）自第{since}章起{_STATUS_LABELS[status]}（正文已写定），"
+                f"本章却在出场人物里，events 也没写 {name} 怎么被释放/逃脱/归来。"
+                f"要么在 events 里写明 {name} 出来的经过，要么把 {name} 从本章出场人物里去掉。"
+            )
+        for key, secret in ledger.revealed_secrets.items():
+            for ev in events:
+                if key in ev and any(w in ev for w in _REVEAL_WORDS):
+                    errors.append(
+                        f"第{ch}章：事件「{ev}」把秘密 [{key}] 又当成新发现揭一次，"
+                        f"但它第{secret.get('chapter')}章已经揭晓（{secret.get('content', '')}）。"
+                        f"已揭晓的事只能用、不能再揭，请换成新的推进。"
+                    )
+                    break
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Backfill: build the ledger from chapters already written
+# ---------------------------------------------------------------------------
+
+
+_FACT_SNAPSHOT_RE = re.compile(r"^story_facts_(\d{4,})\.json$")
+_CHAPTER_FILE_RE = re.compile(r"^chapter_(\d+)\.txt$")
+
+
+def written_chapter_numbers(chapters_dir: Path) -> List[int]:
+    """Chapter numbers that have a locked chapter text file, sorted."""
+    d = Path(chapters_dir)
+    if not d.is_dir():
+        return []
+    nums = set()
+    for p in d.iterdir():
+        m = _CHAPTER_FILE_RE.match(p.name)
+        if m and p.is_file() and int(m.group(1)) > 0:
+            nums.add(int(m.group(1)))
+    return sorted(nums)
+
+
+def latest_fact_snapshot_chapter(snapshots_dir: Path) -> Optional[int]:
+    """Highest chapter with a story-fact snapshot, or None when there is none."""
+    d = Path(snapshots_dir)
+    if not d.is_dir():
+        return None
+    nums = [int(m.group(1)) for p in d.iterdir() if (m := _FACT_SNAPSHOT_RE.match(p.name))]
+    return max(nums) if nums else None
+
+
+@dataclass
+class BackfillResult:
+    first_chapter: int
+    last_chapter: int
+    chapters_extracted: int
+    conflicts_p0: int
+    conflicts_p1: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def backfill_story_facts(
+    project: NovelProject,
+    extractor: FactExtractor,
+    *,
+    chapters_dir: Path,
+    snapshots_dir: Path,
+    to_chapter: Optional[int] = None,
+    on_progress: Optional[Any] = None,
+) -> BackfillResult:
+    """Extract facts from already-written chapters, one by one, and save each ledger snapshot.
+
+    Resumes from the latest existing story-fact snapshot. Chapters must be contiguous from 1;
+    a gap stops with ``FactLedgerError``. Nothing is gated here: backfill records what the
+    prose says, including its conflicts, so later chapters and the planner build on it.
+    """
+
+    written = written_chapter_numbers(chapters_dir)
+    if not written:
+        raise FactLedgerError(f"No written chapters found in '{chapters_dir}'.")
+    target = written[-1] if to_chapter is None else int(to_chapter)
+    if target > written[-1]:
+        raise FactLedgerError(f"to_chapter {target} is beyond the last written chapter {written[-1]}.")
+    missing = sorted(set(range(1, target + 1)) - set(written))
+    if missing:
+        raise FactLedgerError(
+            f"Written chapters are not contiguous: missing {missing[:10]} in '{chapters_dir}'."
+        )
+
+    start_at = latest_fact_snapshot_chapter(snapshots_dir)
+    if start_at is None:
+        ledger = StoryFactLedger()
+        save_fact_snapshot(snapshots_dir, ledger, None)
+        start_at = 0
+    else:
+        ledger, _ = load_fact_snapshot(snapshots_dir, start_at)
+
+    known_characters = [c.name for c in project.characters.values()]
+    known_items = [a.name for a in project.assets.values()]
+    p0 = p1 = 0
+    done = 0
+    for ch in range(start_at + 1, target + 1):
+        path = resolve_chapter_path(chapters_dir, ch)
+        if path is None:
+            raise FactLedgerError(f"Chapter {ch} text disappeared from '{chapters_dir}'.")
+        text = path.read_text(encoding="utf-8")
+        facts = extractor.extract(
+            chapter=ch,
+            chapter_text=text,
+            ledger=ledger,
+            known_characters=known_characters,
+            known_items=known_items,
+            attempt=1,
+        )
+        ledger = ledger.apply(facts)
+        save_fact_snapshot(snapshots_dir, ledger, facts)
+        done += 1
+        p0 += sum(1 for c in facts.conflicts if c.severity == "P0")
+        p1 += sum(1 for c in facts.conflicts if c.severity == "P1")
+        if on_progress is not None:
+            on_progress({"stage": "facts_backfill", "chapter": ch, "target": target})
+    return BackfillResult(
+        first_chapter=start_at + 1,
+        last_chapter=target,
+        chapters_extracted=done,
+        conflicts_p0=p0,
+        conflicts_p1=p1,
+    )

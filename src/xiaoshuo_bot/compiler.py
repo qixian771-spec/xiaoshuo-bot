@@ -439,6 +439,7 @@ class PromptCompiler:
         if next_scene is not None:
             next_events = "；".join(e.strip() for e in next_scene.events if e.strip())
             continuity_block += (
+                ("" if continuity_block.startswith("\n") else "\n") +
                 f"- **下一章章纲（仅供本章结尾导向，严禁提前写下一章的事件）**：第{next_scene.chapter}章"
                 f"《{(next_scene.public_title or next_scene.internal_title).strip()}》：{next_events}\n"
             )

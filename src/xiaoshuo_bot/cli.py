@@ -69,7 +69,8 @@ from .outline_gate import (
 )
 from .pilot import load_case_summaries, parse_chapters_arg, run_pilot
 from .planner import AutoNovelPlanner
-from .production import build_production_engine
+from .production import build_fact_extractor, build_production_engine
+from .story_facts import backfill_story_facts
 from .repair import (
     DEFAULT_MAX_CASCADE_DEPTH,
     HARD_MAX_CASCADE_DEPTH,
@@ -469,6 +470,28 @@ def _cmd_extend(args: argparse.Namespace) -> int:
             batch_size=args.batch_size,
             map_change_interval=args.map_change_interval,
         )
+    print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_facts_backfill(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project).resolve()
+    project = load_project(project_dir)
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else project_dir / "output"
+    provider = _build_text_provider(args)
+    extractor = build_fact_extractor(provider)
+
+    def _progress(evt: Dict[str, Any]) -> None:
+        print(f"[facts-backfill] chapter {evt['chapter']}/{evt['target']}", flush=True)
+
+    res = backfill_story_facts(
+        project,
+        extractor,
+        chapters_dir=out_dir / "chapters",
+        snapshots_dir=out_dir / "snapshots",
+        to_chapter=args.to_chapter,
+        on_progress=_progress,
+    )
     print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
     return 0
 
@@ -2581,12 +2604,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext = sub.add_parser("extend", help="Extend volume outline (with 60-80ch map change) or plan finale")
     p_ext.add_argument("--project", required=True, help="Path to novel project directory")
     p_ext.add_argument("--snapshot", help="Optional path to WorldStateSnapshot JSON")
-    p_ext.add_argument("--batch-size", type=int, default=15, help="Chapters per extension batch")
+    p_ext.add_argument("--batch-size", type=int, default=5, help="Chapters per extension batch")
     p_ext.add_argument("--map-change-interval", type=int, default=60, help="Chapters before map-change reboot")
     p_ext.add_argument("--finale", action="store_true", help="Plan final volume resolving all foreshadows")
     p_ext.add_argument("--num-chapters", type=int, default=8, help="Chapters for --finale volume")
     _add_provider_args(p_ext)
     p_ext.set_defaults(func=_cmd_extend)
+
+    p_fb = sub.add_parser(
+        "facts-backfill",
+        help="Extract story facts from already-written chapters (resumes from the latest fact snapshot)",
+    )
+    p_fb.add_argument("--project", required=True, help="Path to novel project directory")
+    p_fb.add_argument("--output-dir", help="Output directory (defaults to <project>/output)")
+    p_fb.add_argument("--to-chapter", type=int, help="Stop after this chapter (defaults to the last written)")
+    _add_provider_args(p_fb)
+    p_fb.set_defaults(func=_cmd_facts_backfill)
 
     p_cov = sub.add_parser("cover", help="Generate 600x800 compliant book cover with bundled SIL OFL font")
     p_cov.add_argument("--project", required=True, help="Path to novel project directory")

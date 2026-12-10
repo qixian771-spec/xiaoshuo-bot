@@ -33,6 +33,7 @@ from xiaoshuo_bot.plagiarism_guard import (
     PlagiarismViolationError,
 )
 from xiaoshuo_bot.planner import AutoNovelPlanner, PlanningValidationError
+from xiaoshuo_bot.story_facts import StoryFactLedger
 
 
 def _build_scene_dict(
@@ -846,6 +847,7 @@ class TestAutoNovelPlanner(unittest.TestCase):
                     snapshot=snapshot_ch64,
                     optimization_report=opt_report,
                     batch_size=10,
+                    fact_ledger=StoryFactLedger(last_chapter=64),
                     map_change_interval=60,
                 )
                 self.assertTrue(ext_res.triggered_map_change)
