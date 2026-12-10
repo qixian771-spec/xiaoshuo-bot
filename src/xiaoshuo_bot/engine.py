@@ -1985,6 +1985,11 @@ class NovelGenerationEngine:
             chapters_dir,
             skip_chapters=skip_recent_chapters,
         )
+        prompt_context: Dict[str, Any] = {
+            "fact_ledger": self.fact_ledger if self.fact_extractor is not None else None,
+            "blueprint": self.blueprint,
+            "next_scene": eff_scene_map.get(scene.chapter + 1),
+        }
         sys_prompt, user_prompt = self.compiler.compile_scene_prompt(
             scene,
             self.state,
@@ -1993,6 +1998,7 @@ class NovelGenerationEngine:
             prev_chapter_ending_constraint=prev_ending_constraint,
             next_chapter_opening_constraint=next_opening_constraint,
             repair_directives=repair_directives,
+            **prompt_context,
         )
         _write_text_atomic(
             audit_dir / f"ch{scene.chapter:04d}_compiled_prompt.md",
@@ -2044,6 +2050,7 @@ class NovelGenerationEngine:
                     prev_chapter_ending_constraint=prev_ending_constraint,
                     next_chapter_opening_constraint=next_opening_constraint,
                     repair_directives=repair_directives,
+                    **prompt_context,
                 )
                 _write_text_atomic(
                     audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_rewrite_prompt.md",

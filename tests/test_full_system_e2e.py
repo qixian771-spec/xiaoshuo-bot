@@ -31,6 +31,8 @@ from fontTools.ttLib import TTFont
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import with_offline_facts  # noqa: E402
 from xiaoshuo_bot.cli import build_parser, build_serve_server, main as cli_main
 from xiaoshuo_bot.companion import (
     CompanionConfigError,
@@ -1265,6 +1267,7 @@ class TestServerRoutesAndStaticAssets(unittest.TestCase):
 
 
 class TestFullSystemCloudEdgeE2E(unittest.TestCase):
+    @with_offline_facts
     def test_end_to_end_cloud_edge_sse_playwright_woff2_evolution_and_tg(self) -> None:
         char_to_pua = {
             "0": 0xE3E8,

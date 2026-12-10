@@ -4,12 +4,14 @@ from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple
 
 from .anchor_cooldown import cooling_anchors
+from .blueprint import BookBlueprint
 from .genres import GenreRecipe, get_genre
 from .memory import MemoryPyramid
 from .models import NovelProject, ScanReport, SceneOutline, StyleProfile
 from .opening_rules import writer_directives
 from .sanitizers import FICTIONALIZATION_MAP
 from .state import WorldStateManager
+from .story_facts import StoryFactLedger
 
 _KEY_FICTIONALIZATION_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("中国", FICTIONALIZATION_MAP["中国"]),
@@ -319,9 +321,21 @@ class PromptCompiler:
         prev_chapter_ending_constraint: Optional[str] = None,
         next_chapter_opening_constraint: Optional[str] = None,
         repair_directives: Optional[Sequence[str]] = None,
+        fact_ledger: Optional[StoryFactLedger] = None,
+        blueprint: Optional[BookBlueprint] = None,
+        next_scene: Optional[SceneOutline] = None,
     ) -> Tuple[str, str]:
         """Return (system_prompt, user_prompt) dynamically adapted to project POV, panel policy, 5D state & memory."""
         validated_recent_texts = _validate_recent_chapter_texts(scene, recent_chapter_texts)
+        if fact_ledger is not None and fact_ledger.last_chapter != scene.chapter - 1:
+            raise ValueError(
+                f"fact_ledger is at chapter {fact_ledger.last_chapter}, but chapter {scene.chapter} "
+                f"needs the ledger after chapter {scene.chapter - 1}."
+            )
+        if next_scene is not None and next_scene.chapter != scene.chapter + 1:
+            raise ValueError(
+                f"next_scene must be chapter {scene.chapter + 1}, got chapter {next_scene.chapter}."
+            )
         if prev_chapter_ending_constraint is not None and not isinstance(prev_chapter_ending_constraint, str):
             raise ValueError(
                 f"prev_chapter_ending_constraint must be str or None, got {type(prev_chapter_ending_constraint).__name__}"
@@ -411,10 +425,22 @@ class PromptCompiler:
         # Format [Scene_Context]
         events_formatted = "\n".join(f"  {idx}. {ev}" for idx, ev in enumerate(scene.events, start=1))
         continuity_block = ""
-        if state.previous_chapter_tail:
+        previous_chapter_text = validated_recent_texts[-1].strip() if validated_recent_texts else ""
+        if previous_chapter_text:
+            continuity_block = (
+                "\n- **前章衔接**：上一章全文见 [Previous_Chapter]。本章开头必须接住上一章结尾的时间、地点、"
+                "人物处境和悬念，严禁重复照抄上一章的句子。\n"
+            )
+        elif state.previous_chapter_tail:
             continuity_block = (
                 f"\n- **前章结尾衔接锚点（仅作时空连续性参考，严禁重复照抄）**：\n"
                 f"  > {state.previous_chapter_tail}\n"
+            )
+        if next_scene is not None:
+            next_events = "；".join(e.strip() for e in next_scene.events if e.strip())
+            continuity_block += (
+                f"- **下一章章纲（仅供本章结尾导向，严禁提前写下一章的事件）**：第{next_scene.chapter}章"
+                f"《{(next_scene.public_title or next_scene.internal_title).strip()}》：{next_events}\n"
             )
         repair_boundary_parts: List[str] = []
         if clean_prev_constraint:
@@ -597,6 +623,44 @@ class PromptCompiler:
                 "并逐条落实全部返修强制指令，严禁吞钩、时空跳变或相邻章道具吃书。\n"
             )
 
+        facts_block = ""
+        if fact_ledger is not None:
+            facts_block = (
+                "### [Established_Facts]\n"
+                "以下是前文正文已经写定的事实，本章必须与之一致：在押、死亡、失踪的人不能自由行动（除非本章写清怎么出来的）；"
+                "物件只能在当前持有人手里，易手要写出交接；已揭晓的秘密只能当已知信息用，严禁再写成新发现；"
+                "标【紧迫】的钩子本章开头必须先接住；时间只能往后走。\n"
+                f"{fact_ledger.format_for_prompt()}\n\n"
+            )
+        blueprint_block = ""
+        if blueprint is not None:
+            gf = blueprint.golden_finger
+            bp_lines = [
+                "### [Book_Blueprint]",
+                f"- 金手指规则：{gf.rules}",
+                f"- 金手指代价：{gf.cost}",
+                f"- 金手指限制：{gf.limits}",
+            ]
+            unlocked = [u.unlock for u in gf.upgrade_path if u.volume <= scene.volume]
+            if unlocked:
+                bp_lines.append(f"- 已解锁能力（截至第{scene.volume}卷）：" + "；".join(unlocked))
+            vol = next(
+                (v for v in blueprint.volumes if v.chapter_start <= scene.chapter <= v.chapter_end),
+                None,
+            )
+            if vol is not None:
+                bp_lines.append(f"- 本卷（第{vol.index}卷《{vol.title}》）主角目标：{vol.protagonist_goal}")
+                if vol.mainline_step:
+                    bp_lines.append(f"- 本卷主线推进：{vol.mainline_step}")
+            bp_lines.append("- 金手指只能按上述规则、代价和限制使用，严禁本章临时新增能力。")
+            blueprint_block = "\n".join(bp_lines) + "\n\n"
+        previous_chapter_block = ""
+        if previous_chapter_text:
+            previous_chapter_block = (
+                f"### [Previous_Chapter]（第{scene.chapter - 1}章全文，只用于衔接，严禁照抄句子）\n"
+                f"{previous_chapter_text}\n\n"
+            )
+
         user_prompt = (
             "## 2. 资产与五维世界状态 (Asset & 5D World State) - 由系统动态注入\n"
             "### [Character_Identity_Anchor]\n"
@@ -605,6 +669,8 @@ class PromptCompiler:
             f"{asset_data}\n\n"
             "### [World_State_5D]\n"
             f"{world_state_5d}\n\n"
+            f"{facts_block}"
+            f"{blueprint_block}"
             f"{memory_block}"
             "### [Foreshadow_Plan]\n"
             f"{foreshadow_plan}\n\n"
@@ -623,6 +689,7 @@ class PromptCompiler:
             f"{tomato_task_flow}"
             f"{repair_task_flow}\n"
             "## 5. 任务上下文 (Task Input)\n"
+            f"{previous_chapter_block}"
             "### [Scene_Context]\n"
             f"{scene_outline}\n\n"
             "### [Style_Samples]\n"
@@ -644,6 +711,9 @@ class PromptCompiler:
         prev_chapter_ending_constraint: Optional[str] = None,
         next_chapter_opening_constraint: Optional[str] = None,
         repair_directives: Optional[Sequence[str]] = None,
+        fact_ledger: Optional[StoryFactLedger] = None,
+        blueprint: Optional[BookBlueprint] = None,
+        next_scene: Optional[SceneOutline] = None,
     ) -> Tuple[str, str]:
         """Compile a deterministic surgical rewrite prompt when AI-TIC-CHECK detects a production incident."""
         base_sys, base_user = self.compile_scene_prompt(
@@ -654,6 +724,9 @@ class PromptCompiler:
             prev_chapter_ending_constraint=prev_chapter_ending_constraint,
             next_chapter_opening_constraint=next_chapter_opening_constraint,
             repair_directives=repair_directives,
+            fact_ledger=fact_ledger,
+            blueprint=blueprint,
+            next_scene=next_scene,
         )
 
         violation_lines: List[str] = []

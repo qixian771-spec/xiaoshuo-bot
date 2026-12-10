@@ -296,7 +296,7 @@ class StoryFactLedger:
         """Human-readable established-facts block for prompts (writer, extractor, planner)."""
         if self.last_chapter == 0:
             return "（尚无已写章节，以下无已确立事实。）"
-        lines: List[str] = [f"已写到第 {self.last_chapter} 章。"]
+        lines: List[str] = [f"已写到第{self.last_chapter}章。"]
         if self.clock is not None:
             lines.append(f"- 故事时钟：上章结束于{self.clock.label()}" + (f"，地点：{self.location}" if self.location else ""))
         if self.characters:
@@ -305,26 +305,26 @@ class StoryFactLedger:
                 lines.append(
                     f"  · {name}：{_STATUS_LABELS[c.status]}"
                     + (f"，在{c.location}" if c.location else "")
-                    + f"（自第 {c.since_chapter} 章）"
+                    + f"（自第{c.since_chapter}章）"
                 )
         if self.items:
             lines.append("- 物件归属：")
             for name, it in sorted(self.items.items()):
-                lines.append(f"  · {name}：在{it.get('holder', '')}手里（自第 {it.get('since_chapter')} 章）")
+                lines.append(f"  · {name}：在{it.get('holder', '')}手里（自第{it.get('since_chapter')}章）")
         if self.revealed_secrets:
             lines.append("- 已揭晓的秘密（读者和相关人物已知，严禁当成新发现再揭一次）：")
             for key, s in sorted(self.revealed_secrets.items(), key=lambda kv: kv[1].get("chapter", 0)):
-                lines.append(f"  · [{key}] {s.get('content', '')}（第 {s.get('chapter')} 章已揭）")
+                lines.append(f"  · [{key}] {s.get('content', '')}（第{s.get('chapter')}章已揭）")
         if self.open_hooks:
             lines.append("- 尚未回应的钩子：")
             for key, h in sorted(self.open_hooks.items(), key=lambda kv: kv[1].get("chapter", 0)):
                 flag = "【紧迫】" if h.get("urgent") else ""
-                lines.append(f"  · {flag}[{key}] {h.get('content', '')}（第 {h.get('chapter')} 章留下）")
+                lines.append(f"  · {flag}[{key}] {h.get('content', '')}（第{h.get('chapter')}章留下）")
         recent = sorted(self.summaries.items())[-max_summaries:]
         if recent:
             lines.append("- 最近章节事实摘要（来自正文）：")
             for ch, summ in recent:
-                lines.append(f"  · 第 {ch} 章：{summ}")
+                lines.append(f"  · 第{ch}章：{summ}")
         return "\n".join(lines)
 
 
@@ -631,11 +631,11 @@ class FactExtractor:
         known_items: Sequence[str],
     ) -> str:
         return (
-            f"【已确立事实（截至第 {ledger.last_chapter} 章）】\n{ledger.format_for_prompt()}\n\n"
+            f"【已确立事实（截至第{ledger.last_chapter}章）】\n{ledger.format_for_prompt()}\n\n"
             f"【已知人物名单】{'、'.join(known_characters) if known_characters else '（无）'}\n"
             f"【已知关键物件】{'、'.join(known_items) if known_items else '（无）'}\n\n"
             f"【输出格式】\n{_EXTRACTOR_SCHEMA}\n\n"
-            f"【第 {chapter} 章正文】\n{chapter_text}\n"
+            f"【第{chapter}章正文】\n{chapter_text}\n"
         )
 
     def extract(
@@ -732,7 +732,7 @@ def check_facts_against_plan(
             _violation(
                 "FACT_PLAN_POV_ABSENT",
                 pov_name,
-                f"第 {scene.chapter} 章视角人物 {pov_name} 不在正文事实里。",
+                f"第{scene.chapter}章视角人物 {pov_name} 不在正文事实里。",
                 f"本章是 {pov_name} 的视角，正文必须让 {pov_name} 在场并行动。",
             )
         )
@@ -808,7 +808,7 @@ def check_facts_against_ledger(
                     _violation(
                         "FACT_CHAR_STATE",
                         cf.name,
-                        f"{cf.name} 自第 {prev.since_chapter} 章起{_STATUS_LABELS[prev.status]}，"
+                        f"{cf.name} 自第{prev.since_chapter}章起{_STATUS_LABELS[prev.status]}，"
                         f"本章却以{_STATUS_LABELS.get(cf.status, cf.status)}身份行动，正文没交代怎么出来的。",
                         f"要么写清 {cf.name} 被释放/逃脱/归来的经过，要么不要让 {cf.name} 在本章自由行动。",
                     )
@@ -822,7 +822,7 @@ def check_facts_against_ledger(
             _violation(
                 "FACT_ITEM_HOLDER",
                 it.name,
-                f"{it.name} 自第 {prev_item.get('since_chapter')} 章起在{prev_item.get('holder')}手里，"
+                f"{it.name} 自第{prev_item.get('since_chapter')}章起在{prev_item.get('holder')}手里，"
                 f"本章没写交接却到了{it.holder}手里。",
                 f"写清 {it.name} 怎么从{prev_item.get('holder')}到了{it.holder}手里，或者保持原持有人。",
             )
@@ -836,7 +836,7 @@ def check_facts_against_ledger(
             _violation(
                 "FACT_SECRET_REPEAT",
                 sec.key,
-                f"[{sec.key}] 第 {prev_sec.get('chapter')} 章已经揭晓（{prev_sec.get('content', '')}），本章又当成新发现揭一次。",
+                f"[{sec.key}] 第{prev_sec.get('chapter')}章已经揭晓（{prev_sec.get('content', '')}），本章又当成新发现揭一次。",
                 f"[{sec.key}] 读者和人物都已知道，本章只能当已知信息用，不能再写成揭晓或震惊。",
             )
         )

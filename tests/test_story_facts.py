@@ -411,5 +411,65 @@ class TestProductionBuilder(unittest.TestCase):
         self.assertEqual(extractor.model_label, "mimo-strong")
 
 
+
+class TestWriterContext(unittest.TestCase):
+    """Card C: the writer sees the real previous chapter, the established facts and the blueprint."""
+
+    def _compile(self, **kwargs: Any):
+        from xiaoshuo_bot.compiler import PromptCompiler
+        from xiaoshuo_bot.state import WorldStateManager
+
+        proj = _project(scenes=[_scene(1), _scene(2), _scene(3)])
+        prev_text = "第一章正文开头。\n\n" + "中段内容。" * 50 + "\n\n门外传来三下敲门声。"
+        return PromptCompiler(proj).compile_scene_prompt(
+            proj.scenes[1],
+            WorldStateManager(proj),
+            recent_chapter_texts=[prev_text],
+            **kwargs,
+        ), prev_text, proj
+
+    def test_previous_chapter_full_text_next_outline_and_facts(self) -> None:
+        ledger = _ledger_after_ch1()
+        (sys_p, user_p), prev_text, proj = self._compile(fact_ledger=ledger, next_scene=_scene(3))
+        self.assertIn("[Previous_Chapter]", user_p)
+        self.assertIn(prev_text.strip(), user_p)
+        self.assertIn("下一章章纲", user_p)
+        self.assertIn("第3章核心事件", user_p)
+        self.assertIn("[Established_Facts]", user_p)
+        self.assertIn("潘怀安：在押/被控制", user_p)
+        self.assertIn("【紧迫】[敲门人]", user_p)
+        self.assertNotIn("前章结尾衔接锚点", user_p)
+
+    def test_ledger_must_match_chapter(self) -> None:
+        with self.assertRaises(ValueError):
+            self._compile(fact_ledger=StoryFactLedger())
+        with self.assertRaises(ValueError):
+            self._compile(next_scene=_scene(5))
+
+    def test_blueprint_golden_finger_and_volume_goal(self) -> None:
+        from xiaoshuo_bot.blueprint import load_blueprint
+
+        bp = load_blueprint(ROOT / "tests" / "fixtures" / "blueprint_valid.yaml")
+        (sys_p, user_p), _, _ = self._compile(blueprint=bp)
+        self.assertIn("[Book_Blueprint]", user_p)
+        self.assertIn(bp.golden_finger.rules, user_p)
+        self.assertIn(bp.golden_finger.cost, user_p)
+        vol1 = next(v for v in bp.volumes if v.chapter_start <= 2 <= v.chapter_end)
+        self.assertIn(vol1.protagonist_goal, user_p)
+
+    def test_engine_passes_ledger_and_next_scene_to_writer(self) -> None:
+        proj = _project(scenes=[_scene(1), _scene(2)])
+        writer = _ScriptedProvider([_text(GOOD_TEXT)])
+        fact_provider = _ScriptedProvider([_facts_json()])
+        with tempfile.TemporaryDirectory() as tmp:
+            NovelGenerationEngine(
+                proj, writer, tmp, checker=_PassChecker(), fact_extractor=FactExtractor(fact_provider)
+            ).run(target_chapters=[1])
+            first = writer.requests[0].user_prompt
+            self.assertIn("[Established_Facts]", first)
+            self.assertIn("尚无已写章节", first)
+            self.assertIn("第2章核心事件", first)
+
+
 if __name__ == "__main__":
     unittest.main()
