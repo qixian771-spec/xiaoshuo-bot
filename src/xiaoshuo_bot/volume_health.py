@@ -8,8 +8,9 @@ reports (``audit/volume_health_vXXXX.json``) and the lock registry (``audit/volu
 from __future__ import annotations
 
 from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
@@ -17,12 +18,24 @@ from pathlib import Path
 import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .checker import AITicChecker
+from .continuity import (
+    AdjacentChapterSlice,
+    extract_adjacent_slice,
+    run_deterministic_continuity_check,
+)
 from .judge import PairwiseJudge, VALID_VOLUME_HEALTH_CHECK_IDS
-from .models import SHANGHAI_TZ, WorldStateSnapshot
+from .ledger_audit import extract_chapter_ledger_manifest
+from .models import SHANGHAI_TZ, WorldStateSnapshot, resolve_chapter_path
 from .quality_rules import RuleHit, run_l1_checks
+from .sanitizers import scan_compliance, scan_text_hygiene
 
 
 VOLUME_HEALTH_CHECK_IDS: Tuple[str, ...] = VALID_VOLUME_HEALTH_CHECK_IDS
+
+DETAILED_AUDIT_CHAPTER_THRESHOLD: int = 20
+LEDGER_AUDIT_BATCH_SIZE: int = 10
+CONTINUITY_AUDIT_BATCH_SIZE: int = 8
 
 VOLUME_HEALTH_CHECK_TITLES: Dict[str, str] = {
     "VH_01_NO_ROUTINE_REPEAT": "无套路重复与同质化",
@@ -99,6 +112,11 @@ class VolumeHealthReport:
     report_file: str
     lock_file: str
     recorded_at: str
+    chapter_gate_passed: bool = True
+    chapter_gate_audit: List[Dict[str, Any]] = field(default_factory=list)
+    ledger_audit: Dict[str, Any] = field(default_factory=dict)
+    continuity_passed: bool = True
+    continuity_audit: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -116,6 +134,11 @@ class VolumeHealthReport:
             "report_file": self.report_file,
             "lock_file": self.lock_file,
             "recorded_at": self.recorded_at,
+            "chapter_gate_passed": bool(self.chapter_gate_passed),
+            "chapter_gate_audit": [dict(a) for a in self.chapter_gate_audit],
+            "ledger_audit": dict(self.ledger_audit),
+            "continuity_passed": bool(self.continuity_passed),
+            "continuity_audit": dict(self.continuity_audit),
         }
 
 
@@ -423,6 +446,14 @@ def save_volume_health_result(
             f"Inconsistent report state: verdict='PASS' requires lock_state={LOCK_STATE_PASSED!r}, "
             f"got {report.lock_state!r}."
         )
+    if report.verdict == "PASS" and (
+        report.chapter_gate_passed is not True or report.continuity_passed is not True
+    ):
+        raise ValueError(
+            "Inconsistent report state: verdict='PASS' requires chapter_gate_passed=True "
+            f"and continuity_passed=True, got chapter_gate_passed={report.chapter_gate_passed!r}, "
+            f"continuity_passed={report.continuity_passed!r}."
+        )
     if report.verdict == "FAIL" and report.lock_state != LOCK_STATE_LOCKED:
         raise ValueError(
             f"Inconsistent report state: verdict='FAIL' requires lock_state={LOCK_STATE_LOCKED!r}, "
@@ -443,7 +474,18 @@ def save_volume_health_result(
 
     _write_json_atomic(report_path, report.to_dict())
 
-    failed_check_ids = [item.id for item in report.checks if item.status != "PASS"]
+    failed_check_ids: List[str] = [item.id for item in report.checks if item.status != "PASS"]
+    for action in report.repair_actions:
+        aid = str(action.get("check_id") or "").strip()
+        if aid and aid not in failed_check_ids:
+            failed_check_ids.append(aid)
+    if report.chapter_gate_passed is not True and not any(
+        fid.startswith("CH_") for fid in failed_check_ids
+    ):
+        failed_check_ids.append("CH_GATE_FAILED")
+    if report.continuity_passed is not True and "CONT_ADJACENT_GAP" not in failed_check_ids:
+        failed_check_ids.append("CONT_ADJACENT_GAP")
+
     locks["volumes"][str(report.volume_index)] = {
         "volume_index": report.volume_index,
         "volume_title": report.volume_title,
@@ -451,6 +493,8 @@ def save_volume_health_result(
         "chapter_end": report.chapter_end,
         "verdict": report.verdict,
         "lock_state": report.lock_state,
+        "chapter_gate_passed": bool(report.chapter_gate_passed),
+        "continuity_passed": bool(report.continuity_passed),
         "failed_checks": failed_check_ids,
         "repair_actions": [dict(a) for a in report.repair_actions],
         "summary": report.summary,
@@ -573,6 +617,8 @@ def assert_previous_volume_unlocked(audit_dir: str | Path, target_volume: int) -
     rep_lock_state = report_data.get("lock_state")
     rep_vol_idx = report_data.get("volume_index")
     rep_checks = report_data.get("checks")
+    rep_chapter_gate_passed = report_data.get("chapter_gate_passed", True)
+    rep_continuity_passed = report_data.get("continuity_passed", True)
     checks_valid = (
         isinstance(rep_checks, list)
         and {c.get("id") for c in rep_checks if isinstance(c, dict)} == set(VOLUME_HEALTH_CHECK_IDS)
@@ -583,6 +629,8 @@ def assert_previous_volume_unlocked(audit_dir: str | Path, target_volume: int) -
         or rep_lock_state != LOCK_STATE_PASSED
         or rep_vol_idx != prev_vol
         or not checks_valid
+        or rep_chapter_gate_passed is not True
+        or rep_continuity_passed is not True
     ):
         rep_failed = (
             [
@@ -593,16 +641,108 @@ def assert_previous_volume_unlocked(audit_dir: str | Path, target_volume: int) -
             if isinstance(rep_checks, list)
             else []
         )
+        if rep_chapter_gate_passed is not True and "CH_GATE_FAILED" not in rep_failed:
+            rep_failed.append("CH_GATE_FAILED")
+        if rep_continuity_passed is not True and "CONT_ADJACENT_GAP" not in rep_failed:
+            rep_failed.append("CONT_ADJACENT_GAP")
         raise VolumeHealthLockError(
             f"禁止进入第 {target_volume} 卷：第 {prev_vol} 卷体检报告未通过校验 "
             f"(report_verdict={rep_verdict!r}, report_lock_state={rep_lock_state!r}, "
-            f"report_volume={rep_vol_idx!r}, checks_valid={checks_valid})。",
+            f"report_volume={rep_vol_idx!r}, checks_valid={checks_valid}, "
+            f"chapter_gate_passed={rep_chapter_gate_passed!r}, "
+            f"continuity_passed={rep_continuity_passed!r})。",
             volume_index=prev_vol,
             failed_checks=rep_failed or ["REPORT_VERDICT_NOT_PASS"],
             lock_file=lock_path,
             report_file=report_path,
             repair_actions=list(report_data.get("repair_actions") or recorded_repairs),
         )
+
+
+def _load_pre_chapter_snapshot(
+    snapshots_dir: Optional[Path],
+    chapter: int,
+) -> Optional[WorldStateSnapshot]:
+    """Load the WorldStateSnapshot immediately preceding ``chapter``, if present on disk."""
+    if snapshots_dir is None:
+        return None
+    candidates: List[Path] = []
+    if chapter <= 1:
+        candidates.append(snapshots_dir / "chapter_0000_initial.json")
+        candidates.append(snapshots_dir / "chapter_00_initial.json")
+    else:
+        prev_ch = chapter - 1
+        candidates.append(snapshots_dir / f"chapter_{prev_ch:04d}_after.json")
+        if prev_ch < 100:
+            candidates.append(snapshots_dir / f"chapter_{prev_ch:02d}_after.json")
+    for path in candidates:
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Pre-chapter snapshot '{path}' for chapter {chapter} is corrupted: {exc}"
+                ) from exc
+            if not isinstance(raw, MappingABC):
+                raise ValueError(
+                    f"Pre-chapter snapshot '{path}' must be a JSON object, got {type(raw).__name__}."
+                )
+            return WorldStateSnapshot.from_dict(dict(raw))
+    return None
+
+
+def _verify_chapter_disk_integrity(
+    chapters_dir: Path,
+    chapter: int,
+    world_state_snapshot: Mapping[str, Any],
+) -> List[str]:
+    """Verify disk chapter text == meta.body, meta.sha256 == disk sha256, and snapshot chapter_hashes match."""
+    issues: List[str] = []
+    ch_path = resolve_chapter_path(chapters_dir, chapter)
+    if ch_path is None or not ch_path.is_file():
+        return [f"第 {chapter} 章缺少磁盘正文文件 chapter_{chapter:04d}.txt"]
+
+    disk_text = ch_path.read_text(encoding="utf-8")
+    disk_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
+
+    meta_path = chapters_dir / f"chapter_{chapter:04d}.meta.json"
+    if not meta_path.is_file():
+        issues.append(f"第 {chapter} 章缺少元数据文件 {meta_path.name}")
+    else:
+        try:
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            issues.append(f"第 {chapter} 章元数据 {meta_path.name} 解析失败: {exc}")
+        else:
+            if not isinstance(meta_data, MappingABC):
+                issues.append(f"第 {chapter} 章元数据 {meta_path.name} 非法（非 JSON 对象）")
+            else:
+                meta_body = meta_data.get("body")
+                if not isinstance(meta_body, str) or meta_body != disk_text:
+                    issues.append(
+                        f"第 {chapter} 章 {meta_path.name} 的 body 与磁盘正文 {ch_path.name} 不一致"
+                    )
+                meta_sha = meta_data.get("sha256")
+                if not isinstance(meta_sha, str) or meta_sha != disk_sha:
+                    issues.append(
+                        f"第 {chapter} 章 {meta_path.name} 的 sha256 ({meta_sha!r}) "
+                        f"与磁盘正文哈希 ({disk_sha}) 不一致"
+                    )
+
+    snap_hashes = world_state_snapshot.get("chapter_hashes")
+    if not isinstance(snap_hashes, MappingABC):
+        issues.append(f"第 {chapter} 章：终态快照缺少 chapter_hashes 映射，无法校验哈希一致性")
+    else:
+        expected_snap_sha = (
+            snap_hashes.get(chapter) if chapter in snap_hashes else snap_hashes.get(str(chapter))
+        )
+        if not isinstance(expected_snap_sha, str) or expected_snap_sha != disk_sha:
+            issues.append(
+                f"第 {chapter} 章：终态快照 chapter_hashes[{chapter}] ({expected_snap_sha!r}) "
+                f"与磁盘正文哈希 ({disk_sha}) 不一致"
+            )
+
+    return issues
 
 
 def run_volume_health_check(
@@ -617,6 +757,12 @@ def run_volume_health_check(
     prev_volume_spec: Any = None,
     core_selling_point_keywords: Optional[Sequence[str]] = None,
     prior_volume_chapters: Optional[Sequence[Tuple[int, str]]] = None,
+    checker: Optional[Any] = None,
+    chapters_dir: Optional[str | Path] = None,
+    snapshots_dir: Optional[str | Path] = None,
+    enable_detailed_ledger_audit: Optional[bool] = None,
+    enable_detailed_continuity_audit: Optional[bool] = None,
+    fail_fast: bool = False,
 ) -> VolumeHealthReport:
     """Execute deterministic + cross-model semantic 6-point volume health audit and persist lock state."""
     if volume_spec is None:
@@ -630,6 +776,42 @@ def run_volume_health_check(
             f"judge must be a PairwiseJudge instance (enforcing cross-family isolation), "
             f"got {type(judge).__name__}."
         )
+    if not isinstance(fail_fast, bool):
+        raise ValueError(f"fail_fast must be a bool, got {fail_fast!r}.")
+    if enable_detailed_ledger_audit is not None and not isinstance(
+        enable_detailed_ledger_audit, bool
+    ):
+        raise ValueError(
+            f"enable_detailed_ledger_audit must be a bool or None, got {enable_detailed_ledger_audit!r}."
+        )
+    if enable_detailed_continuity_audit is not None and not isinstance(
+        enable_detailed_continuity_audit, bool
+    ):
+        raise ValueError(
+            "enable_detailed_continuity_audit must be a bool or None, "
+            f"got {enable_detailed_continuity_audit!r}."
+        )
+    if checker is not None and not callable(getattr(checker, "scan", None)):
+        raise TypeError(
+            f"checker must expose a callable .scan(...) method, got {type(checker).__name__}."
+        )
+
+    chapters_dir_path: Optional[Path] = None
+    if chapters_dir is not None:
+        if not isinstance(chapters_dir, (str, Path)) or not str(chapters_dir).strip():
+            raise ValueError(f"chapters_dir must be a non-empty path or None, got {chapters_dir!r}.")
+        chapters_dir_path = Path(chapters_dir).resolve()
+        if not chapters_dir_path.is_dir():
+            raise FileNotFoundError(f"chapters_dir does not exist: '{chapters_dir_path}'.")
+
+    snapshots_dir_path: Optional[Path] = None
+    if snapshots_dir is not None:
+        if not isinstance(snapshots_dir, (str, Path)) or not str(snapshots_dir).strip():
+            raise ValueError(f"snapshots_dir must be a non-empty path or None, got {snapshots_dir!r}.")
+        snapshots_dir_path = Path(snapshots_dir).resolve()
+        if not snapshots_dir_path.is_dir():
+            raise FileNotFoundError(f"snapshots_dir does not exist: '{snapshots_dir_path}'.")
+
     audit_path = _validate_audit_dir(audit_dir)
 
     vol_index = _field(volume_spec, "index")
@@ -960,6 +1142,456 @@ def run_volume_health_check(
         if in_span or referenced:
             relevant_cast_cards.append(_extract_cast_card(member))
 
+    # ------------------------------------------------------------------
+    # Stage 1E: Per-Chapter Full Gate Rescan (AITic + Compliance + Hygiene + Disk/Hash Integrity)
+    # Always enabled by default with zero opt-out path.
+    # ------------------------------------------------------------------
+    project_meta = getattr(project, "meta", None)
+    eff_pov_mode = str(getattr(project_meta, "pov_mode", "third_limited") or "third_limited")
+    eff_panel_policy = str(getattr(project_meta, "panel_policy", "forbid") or "forbid")
+    eff_contract_track = str(getattr(project_meta, "contract_track", "legacy") or "legacy")
+
+    eff_checker = (
+        checker
+        if checker is not None
+        else AITicChecker(
+            pov_mode=eff_pov_mode,
+            panel_policy=eff_panel_policy,
+            contract_track=eff_contract_track,
+            check_text_hygiene=(eff_contract_track != "legacy"),
+        )
+    )
+    eff_check_modern = bool(getattr(eff_checker, "check_modern_identifiers", True))
+
+    scene_by_ch: Dict[int, Any] = {}
+    for sc in project_scenes:
+        sc_ch = getattr(sc, "chapter", None)
+        if _is_strict_int(sc_ch):
+            scene_by_ch[int(sc_ch)] = sc
+    chapter_texts_map: Dict[int, str] = {ch: txt for ch, txt in sorted_chapters}
+
+    chapter_gate_passed: bool = True
+    chapter_gate_audit: List[Dict[str, Any]] = []
+    ch_static_fail_chs: List[int] = []
+    ch_static_evidences: List[str] = []
+    ch_comp_fail_chs: List[int] = []
+    ch_comp_evidences: List[str] = []
+    ch_hyg_fail_chs: List[int] = []
+    ch_hyg_evidences: List[str] = []
+    ch_hash_fail_chs: List[int] = []
+    ch_hash_evidences: List[str] = []
+
+    for ch_no, ch_text in sorted_chapters:
+        sc = scene_by_ch.get(ch_no)
+        pre_ws = _load_pre_chapter_snapshot(snapshots_dir_path, ch_no)
+        if pre_ws is not None:
+            due_fs = [
+                fs
+                for fs in pre_ws.foreshadows.values()
+                if fs.due_chapter <= ch_no and fs.status != "resolved"
+            ]
+            plant_fs = [
+                fs
+                for fs in pre_ws.foreshadows.values()
+                if fs.plant_chapter == ch_no and fs.due_chapter >= ch_no and fs.status == "pending"
+            ]
+        else:
+            due_fs = [
+                fs
+                for fs in project_foreshadows.values()
+                if getattr(fs, "due_chapter", None) == ch_no
+            ]
+            plant_fs = [
+                fs
+                for fs in project_foreshadows.values()
+                if getattr(fs, "plant_chapter", None) == ch_no
+                and getattr(fs, "due_chapter", ch_no) >= ch_no
+            ]
+
+        scan_rep = eff_checker.scan(
+            text=ch_text,
+            scene=sc,
+            characters=project_characters,
+            due_foreshadows=due_fs,
+            plant_foreshadows=plant_fs,
+            project_meta=project_meta,
+            world_state=pre_ws,
+            chapter=ch_no,
+        )
+        raw_static_crits = [
+            v
+            for v in getattr(scan_rep, "violations", [])
+            if str(getattr(v, "severity", "")).upper() == "CRITICAL"
+            and str(getattr(v, "category", ""))
+            not in ("COMPLIANCE_VIOLATION", "TEXT_HYGIENE_VIOLATION")
+        ]
+        # Also catch any checker returning passed=False without non-compliance/non-hygiene violations
+        other_scan_crits = [
+            v
+            for v in getattr(scan_rep, "violations", [])
+            if str(getattr(v, "severity", "")).upper() == "CRITICAL"
+        ]
+        static_passed = len(raw_static_crits) == 0 and (
+            bool(getattr(scan_rep, "passed", True)) or len(other_scan_crits) > 0
+        )
+
+        comp_crits = [
+            v
+            for v in scan_compliance(ch_text, check_modern_identifiers=eff_check_modern)
+            if str(getattr(v, "severity", "")).upper() == "CRITICAL"
+        ]
+        hyg_crits = [
+            v
+            for v in scan_text_hygiene(ch_text, panel_policy=eff_panel_policy)
+            if str(getattr(v, "severity", "")).upper() == "CRITICAL"
+        ]
+        hash_issues = (
+            _verify_chapter_disk_integrity(chapters_dir_path, ch_no, world_state_snapshot)
+            if chapters_dir_path is not None
+            else []
+        )
+
+        ch_ok = (
+            static_passed
+            and len(comp_crits) == 0
+            and len(hyg_crits) == 0
+            and len(hash_issues) == 0
+        )
+        if not ch_ok:
+            chapter_gate_passed = False
+
+        static_entries = [
+            {
+                "rule_id": str(v.rule_id),
+                "category": str(v.category),
+                "matched_text": str(v.matched_text)[:120],
+                "fix_hint": str(v.fix_hint)[:200],
+            }
+            for v in raw_static_crits
+        ]
+        if not static_passed and not static_entries:
+            static_entries.append(
+                {
+                    "rule_id": "CH_STATIC_FAILED",
+                    "category": "STATIC_GATE",
+                    "matched_text": "",
+                    "fix_hint": "AITicChecker.scan 返回未通过",
+                }
+            )
+        comp_entries = [
+            {
+                "rule_id": str(v.rule_id),
+                "category": str(v.category),
+                "matched_text": str(v.matched_text)[:120],
+                "suggestion": str(v.suggestion)[:200],
+            }
+            for v in comp_crits
+        ]
+        hyg_entries = [
+            {
+                "rule_id": str(v.rule_id),
+                "category": str(v.category),
+                "matched_text": str(v.matched_text)[:120],
+                "suggestion": str(v.suggestion)[:200],
+            }
+            for v in hyg_crits
+        ]
+
+        if not static_passed:
+            ch_static_fail_chs.append(ch_no)
+            rids = sorted({e["rule_id"] for e in static_entries})
+            ch_static_evidences.append(f"第{ch_no}章命中 {', '.join(rids)}")
+        if comp_entries:
+            ch_comp_fail_chs.append(ch_no)
+            rids = sorted({f"{e['rule_id']}({e['matched_text']})" for e in comp_entries})
+            ch_comp_evidences.append(f"第{ch_no}章命中 {', '.join(rids)}")
+        if hyg_entries:
+            ch_hyg_fail_chs.append(ch_no)
+            rids = sorted({f"{e['rule_id']}({e['matched_text']})" for e in hyg_entries})
+            ch_hyg_evidences.append(f"第{ch_no}章命中 {', '.join(rids)}")
+        if hash_issues:
+            ch_hash_fail_chs.append(ch_no)
+            ch_hash_evidences.extend(hash_issues)
+
+        chapter_gate_audit.append(
+            {
+                "chapter": ch_no,
+                "passed": ch_ok,
+                "static_passed": static_passed,
+                "compliance_passed": len(comp_entries) == 0,
+                "hygiene_passed": len(hyg_entries) == 0,
+                "hash_integrity_passed": len(hash_issues) == 0,
+                "static_violations": static_entries,
+                "compliance_violations": comp_entries,
+                "hygiene_violations": hyg_entries,
+                "hash_issues": list(hash_issues),
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 1F: Deterministic Ledger-vs-Prose Audit (feeds VH_06)
+    # ------------------------------------------------------------------
+    vol_scenes_with_text = [
+        scene_by_ch[ch_no] for ch_no, _ in sorted_chapters if ch_no in scene_by_ch
+    ]
+    ledger_manifest = extract_chapter_ledger_manifest(
+        vol_scenes_with_text,
+        chapter_texts_map,
+        character_names=project_characters,
+    )
+    for flag in ledger_manifest["critical_flags"]:
+        flag_ch = int(flag["chapter"])
+        det_issues["VH_06_LEDGER_AND_DEBT_MATH"].append(
+            f"[{flag['rule_id']}] {flag['message']}"
+        )
+        det_chapters["VH_06_LEDGER_AND_DEBT_MATH"].add(flag_ch)
+        det_hints["VH_06_LEDGER_AND_DEBT_MATH"].append(
+            f"返修第 {flag_ch} 章并同步核校 outline.yaml 的 ledger_mutations（{flag['rule_id']}: {flag['ledger_key']} {flag['delta']:+g}），消除无正文事件的空账。"
+        )
+
+    ledger_audit_summary: Dict[str, Any] = {
+        "deterministic_passed": bool(ledger_manifest["passed"]),
+        "chapter_count": int(ledger_manifest["chapter_count"]),
+        "chapters_with_mutations": int(ledger_manifest["chapters_with_mutations"]),
+        "critical_count": int(ledger_manifest["critical_count"]),
+        "warning_count": int(ledger_manifest["warning_count"]),
+        "critical_flags": list(ledger_manifest["critical_flags"]),
+        "warning_flags": list(ledger_manifest["warning_flags"]),
+        "chapters": [
+            {
+                "chapter": entry["chapter"],
+                "title": entry.get("title", ""),
+                "ledger_mutations": entry["ledger_mutations"],
+                "deterministic_flags": entry["deterministic_flags"],
+                "evidence_sentences": entry["evidence_sentences"],
+            }
+            for entry in ledger_manifest["chapters"]
+            if entry["ledger_mutations"] or entry["deterministic_flags"]
+        ],
+        "semantic_reviews": [],
+    }
+
+    # ------------------------------------------------------------------
+    # Stage 1G: Adjacent-Chapter Continuity Slices & Deterministic Audit
+    # ------------------------------------------------------------------
+    adjacent_slices: List[AdjacentChapterSlice] = []
+    continuity_det_issues: List[Dict[str, Any]] = []
+    continuity_det_criticals: List[Dict[str, Any]] = []
+    continuity_slices_summary: List[Dict[str, Any]] = []
+
+    for (prev_ch, prev_txt), (next_ch, next_txt) in zip(sorted_chapters, sorted_chapters[1:]):
+        slc = extract_adjacent_slice(
+            prev_chapter=prev_ch,
+            prev_text=prev_txt,
+            next_chapter=next_ch,
+            next_text=next_txt,
+            prev_scene=scene_by_ch.get(prev_ch),
+            next_scene=scene_by_ch.get(next_ch),
+        )
+        adjacent_slices.append(slc)
+        cont_res = run_deterministic_continuity_check(slc)
+        pair_issues = [i.to_dict() for i in cont_res.issues]
+        for pi in pair_issues:
+            continuity_det_issues.append(pi)
+            if str(pi.get("severity", "")).upper() == "CRITICAL":
+                continuity_det_criticals.append(pi)
+        continuity_slices_summary.append(
+            {
+                "prev_chapter": prev_ch,
+                "next_chapter": next_ch,
+                "passed": cont_res.passed,
+                "needs_judge_review": cont_res.needs_judge_review,
+                "issue_count": len(pair_issues),
+                "slice_summary": dict(cont_res.slice_summary),
+            }
+        )
+
+    continuity_passed: bool = len(continuity_det_criticals) == 0
+    continuity_audit_summary: Dict[str, Any] = {
+        "deterministic_passed": continuity_passed,
+        "semantic_passed": True,
+        "pair_count": len(adjacent_slices),
+        "deterministic_issues": list(continuity_det_issues),
+        "semantic_issues": [],
+        "slices_summary": list(continuity_slices_summary),
+    }
+
+    # Helper to construct extra hard-gate repair actions (Stage 1E + Stage 1G/2 continuity)
+    def _build_extra_repair_actions(
+        sem_blocking_continuity: Sequence[Mapping[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        extras: List[Dict[str, Any]] = []
+        if ch_static_fail_chs:
+            chs = sorted(set(ch_static_fail_chs))
+            extras.append(
+                {
+                    "check_id": "CH_STATIC_GATE",
+                    "title": "全卷单章静态红线复扫（AITicChecker）",
+                    "source": "deterministic",
+                    "chapters": chs,
+                    "evidence": "；".join(ch_static_evidences),
+                    "repair_hint": f"返修第 {chs} 章，逐一消除 AITicChecker CRITICAL 违规后重跑 volume-check。",
+                }
+            )
+        if ch_comp_fail_chs:
+            chs = sorted(set(ch_comp_fail_chs))
+            extras.append(
+                {
+                    "check_id": "CH_COMPLIANCE_GATE",
+                    "title": "全卷单章合规红线复扫（scan_compliance）",
+                    "source": "deterministic",
+                    "chapters": chs,
+                    "evidence": "；".join(ch_comp_evidences),
+                    "repair_hint": f"返修第 {chs} 章，替换所有涉敏/现实机构称谓等合规违规词并同步元数据与快照。",
+                }
+            )
+        if ch_hyg_fail_chs:
+            chs = sorted(set(ch_hyg_fail_chs))
+            extras.append(
+                {
+                    "check_id": "CH_HYGIENE_GATE",
+                    "title": "全卷单章标点与文本卫生复扫（scan_text_hygiene）",
+                    "source": "deterministic",
+                    "chapters": chs,
+                    "evidence": "；".join(ch_hyg_evidences),
+                    "repair_hint": f"返修第 {chs} 章，清除半角标点、直角引号、非法括号、元小说词或不配对弯引号。",
+                }
+            )
+        if ch_hash_fail_chs:
+            chs = sorted(set(ch_hash_fail_chs))
+            extras.append(
+                {
+                    "check_id": "CH_HASH_INTEGRITY",
+                    "title": "章节正文与元数据/快照哈希一致性核验",
+                    "source": "deterministic",
+                    "chapters": chs,
+                    "evidence": "；".join(ch_hash_evidences),
+                    "repair_hint": f"核对第 {chs} 章磁盘正文、chapter_XXXX.meta.json 与终态快照 chapter_hashes，通过正式返修流程同步刷新。",
+                }
+            )
+        if continuity_det_criticals or sem_blocking_continuity:
+            cont_chs_set: set[int] = set()
+            cont_ev_parts: List[str] = []
+            cont_hint_parts: List[str] = []
+            for ci in continuity_det_criticals:
+                cont_chs_set.add(int(ci["prev_chapter"]))
+                cont_chs_set.add(int(ci["next_chapter"]))
+                cont_ev_parts.append(
+                    f"[确定性 {ci['rule_id']} Ch{ci['prev_chapter']}->Ch{ci['next_chapter']}] {ci['evidence']}"
+                )
+                hint = str(ci.get("repair_hint") or "").strip()
+                if hint and hint not in cont_hint_parts:
+                    cont_hint_parts.append(hint)
+            for si in sem_blocking_continuity:
+                cont_chs_set.add(int(si["prev_chapter"]))
+                cont_chs_set.add(int(si["next_chapter"]))
+                cont_ev_parts.append(
+                    f"[语义 {si['severity']}/{si['dimension']} Ch{si['prev_chapter']}->Ch{si['next_chapter']}] {si['evidence']}"
+                )
+                hint = str(si.get("repair_hint") or "").strip()
+                if hint and hint not in cont_hint_parts:
+                    cont_hint_parts.append(hint)
+            cont_source = (
+                "both"
+                if (continuity_det_criticals and sem_blocking_continuity)
+                else ("deterministic" if continuity_det_criticals else "semantic")
+            )
+            extras.append(
+                {
+                    "check_id": "CONT_ADJACENT_GAP",
+                    "title": "相邻章衔接一致性检查（人物/时间/道具/钩子）",
+                    "source": cont_source,
+                    "chapters": sorted(cont_chs_set),
+                    "evidence": "；".join(cont_ev_parts),
+                    "repair_hint": "；".join(cont_hint_parts)
+                    or f"返修第 {sorted(cont_chs_set)} 章接缝段落，消除跨章时间/地点/道具/钩子断层。",
+                }
+            )
+        return extras
+
+    # ------------------------------------------------------------------
+    # Optional fail-fast: ONLY short-circuits to FAIL+LOCK (0 tokens) when
+    # deterministic gates ALREADY failed. Never skips checks to pass!
+    # ------------------------------------------------------------------
+    has_det_vh_failure = any(det_issues[cid] for cid in VOLUME_HEALTH_CHECK_IDS)
+    if fail_fast and (has_det_vh_failure or (not chapter_gate_passed) or (not continuity_passed)):
+        ff_checks: List[VolumeHealthCheckItem] = []
+        ff_repairs: List[Dict[str, Any]] = []
+        ff_failed_labels: List[str] = []
+        for cid in VOLUME_HEALTH_CHECK_IDS:
+            det_ok = len(det_issues[cid]) == 0
+            if det_ok:
+                ff_checks.append(
+                    VolumeHealthCheckItem(
+                        id=cid,
+                        title=VOLUME_HEALTH_CHECK_TITLES[cid],
+                        status="PASS",
+                        deterministic_passed=True,
+                        semantic_passed=True,
+                        chapters=[],
+                        evidence="[fail-fast] 确定性核验通过（因其他硬门禁失败提前锁卷，未调用强模型语义复核）。",
+                        repair_hint="",
+                    )
+                )
+            else:
+                ff_failed_labels.append(cid)
+                chs = sorted(det_chapters[cid]) or [fallback_chapter]
+                ev = f"[确定性失败] {'；'.join(det_issues[cid])}"
+                hint = "；".join(dict.fromkeys(h for h in det_hints[cid] if h))
+                ff_checks.append(
+                    VolumeHealthCheckItem(
+                        id=cid,
+                        title=VOLUME_HEALTH_CHECK_TITLES[cid],
+                        status="FAIL",
+                        deterministic_passed=False,
+                        semantic_passed=False,
+                        chapters=chs,
+                        evidence=ev,
+                        repair_hint=hint,
+                    )
+                )
+                ff_repairs.append(
+                    {
+                        "check_id": cid,
+                        "title": VOLUME_HEALTH_CHECK_TITLES[cid],
+                        "source": "deterministic",
+                        "chapters": chs,
+                        "evidence": ev,
+                        "repair_hint": hint,
+                    }
+                )
+        extra_repairs = _build_extra_repair_actions([])
+        ff_repairs.extend(extra_repairs)
+        for ex in extra_repairs:
+            ff_failed_labels.append(str(ex["check_id"]))
+        ff_summary = (
+            f"[fail-fast 0-token 提前锁卷] 确定性硬门禁未通过（{', '.join(ff_failed_labels)}），"
+            "已跳过强模型语义复核并保持锁卷。"
+        )
+        ff_report = VolumeHealthReport(
+            volume_index=vol_index,
+            volume_title=vol_title,
+            chapter_start=ch_start,
+            chapter_end=ch_end,
+            verdict="FAIL",
+            lock_state=LOCK_STATE_LOCKED,
+            checks=ff_checks,
+            repair_actions=ff_repairs,
+            summary=ff_summary,
+            judge_model=judge.judge_model,
+            writer_model=judge.writer_model,
+            report_file="",
+            lock_file="",
+            recorded_at=_now_shanghai_iso(),
+            chapter_gate_passed=chapter_gate_passed,
+            chapter_gate_audit=chapter_gate_audit,
+            ledger_audit=ledger_audit_summary,
+            continuity_passed=continuity_passed,
+            continuity_audit=continuity_audit_summary,
+        )
+        save_volume_health_result(audit_path, ff_report)
+        return ff_report
+
     deterministic_summary: Dict[str, Any] = {
         "volume_index": vol_index,
         "chapter_start": ch_start,
@@ -986,6 +1618,12 @@ def run_volume_health_check(
         },
         "l1_hits": [h.to_dict() for h in l1_hits],
         "numeric_balances": dict(numeric_balances),
+        "chapter_gate_passed": chapter_gate_passed,
+        "chapter_gate_failed_chapters": sorted(
+            set(ch_static_fail_chs + ch_comp_fail_chs + ch_hyg_fail_chs + ch_hash_fail_chs)
+        ),
+        "ledger_audit": ledger_audit_summary,
+        "continuity_audit": continuity_audit_summary,
     }
 
     judge_result = judge.volume_health_review(
@@ -995,6 +1633,68 @@ def run_volume_health_check(
         cast_cards=relevant_cast_cards,
         deterministic_summary=deterministic_summary,
     )
+
+    # ------------------------------------------------------------------
+    # Stage 2B: Chunked Strong-Judge Ledger Alignment Audit (> threshold or explicit)
+    # ------------------------------------------------------------------
+    run_detailed_ledger = (
+        enable_detailed_ledger_audit
+        if enable_detailed_ledger_audit is not None
+        else (len(sorted_chapters) > DETAILED_AUDIT_CHAPTER_THRESHOLD)
+    )
+    vh6_detailed_ledger_issues: List[Dict[str, Any]] = []
+    if run_detailed_ledger:
+        ledger_judge_entries: List[Dict[str, Any]] = []
+        for entry in ledger_manifest["chapters"]:
+            ch_no = int(entry["chapter"])
+            has_nonzero_mut = any(
+                float(m.get("delta", 0.0)) != 0.0 for m in entry.get("ledger_mutations", [])
+            )
+            if has_nonzero_mut or entry.get("deterministic_flags"):
+                ledger_judge_entries.append(
+                    {
+                        "chapter": ch_no,
+                        "title": entry.get("title", ""),
+                        "text": chapter_texts_map[ch_no],
+                        "ledger_mutations": entry["ledger_mutations"],
+                        "deterministic_flags": entry["deterministic_flags"],
+                        "evidence_sentences": entry["evidence_sentences"],
+                    }
+                )
+        for start_idx in range(0, len(ledger_judge_entries), LEDGER_AUDIT_BATCH_SIZE):
+            batch = ledger_judge_entries[start_idx : start_idx + LEDGER_AUDIT_BATCH_SIZE]
+            la_res = judge.ledger_alignment_review(batch)
+            ledger_audit_summary["semantic_reviews"].append(
+                {
+                    "chapters": [int(e["chapter"]) for e in batch],
+                    "verdict": la_res.verdict,
+                    "issues": list(la_res.issues),
+                    "summary": la_res.summary,
+                }
+            )
+            if la_res.verdict == "FAIL":
+                vh6_detailed_ledger_issues.extend(la_res.issues)
+
+    # ------------------------------------------------------------------
+    # Stage 2C: Chunked Strong-Judge Adjacent Continuity Audit (> threshold or explicit)
+    # ------------------------------------------------------------------
+    run_detailed_continuity = (
+        enable_detailed_continuity_audit
+        if enable_detailed_continuity_audit is not None
+        else (len(sorted_chapters) > DETAILED_AUDIT_CHAPTER_THRESHOLD)
+    )
+    sem_blocking_continuity: List[Dict[str, Any]] = []
+    if run_detailed_continuity and adjacent_slices:
+        for start_idx in range(0, len(adjacent_slices), CONTINUITY_AUDIT_BATCH_SIZE):
+            batch_slices = adjacent_slices[start_idx : start_idx + CONTINUITY_AUDIT_BATCH_SIZE]
+            cr_res = judge.continuity_review(batch_slices)
+            for issue in cr_res.issues:
+                continuity_audit_summary["semantic_issues"].append(dict(issue))
+                if str(issue.get("severity", "")).upper() in ("P0", "P1"):
+                    sem_blocking_continuity.append(dict(issue))
+            if cr_res.verdict == "FAIL":
+                continuity_audit_summary["semantic_passed"] = False
+                continuity_passed = False
 
     # ------------------------------------------------------------------
     # Stage 3: Merge Deterministic & Semantic Verdicts + Atomic Persist
@@ -1011,16 +1711,34 @@ def run_volume_health_check(
         sem_item = sem_by_id[cid]
         det_passed = len(det_issues[cid]) == 0
         sem_passed = sem_item["status"] == "PASS"
+        extra_sem_evs: List[str] = []
+        extra_sem_hints: List[str] = []
+        extra_sem_chs: set[int] = set()
+
+        if cid == "VH_06_LEDGER_AND_DEBT_MATH" and vh6_detailed_ledger_issues:
+            sem_passed = False
+            for li in vh6_detailed_ledger_issues:
+                extra_sem_chs.add(int(li["chapter"]))
+                extra_sem_evs.append(
+                    f"[分片账实审计 Ch{li['chapter']}/{li['ledger_key']}] {li['evidence']}"
+                )
+                hint = str(li.get("repair_hint") or "").strip()
+                if hint and hint not in extra_sem_hints:
+                    extra_sem_hints.append(hint)
+
         if not det_passed:
             det_failed_ids.append(cid)
 
         final_status = "PASS" if (det_passed and sem_passed) else "FAIL"
         sem_chs = [c for c in sem_item["chapters"] if _is_strict_int(c) and c >= 1]
-        combined_chs = sorted(det_chapters[cid] | set(sem_chs))
+        combined_chs = sorted(det_chapters[cid] | set(sem_chs) | extra_sem_chs)
         if final_status == "FAIL" and not combined_chs:
             combined_chs = [fallback_chapter]
 
         sem_ev = str(sem_item["evidence"]).strip()
+        if extra_sem_evs:
+            sem_ev = f"{sem_ev} | {'；'.join(extra_sem_evs)}" if sem_ev else "；".join(extra_sem_evs)
+
         if not det_passed and not sem_passed:
             evidence = f"[确定性失败] {'；'.join(det_issues[cid])} | [语义复核失败] {sem_ev}"
         elif not det_passed:
@@ -1042,6 +1760,9 @@ def run_volume_health_check(
                 sem_hint = str(sem_item.get("repair_hint") or "").strip()
                 if sem_hint and sem_hint not in hint_parts:
                     hint_parts.append(sem_hint)
+                for eh in extra_sem_hints:
+                    if eh and eh not in hint_parts:
+                        hint_parts.append(eh)
             repair_hint = "；".join(hint_parts)
 
         check_item = VolumeHealthCheckItem(
@@ -1073,15 +1794,30 @@ def run_volume_health_check(
                 }
             )
 
-    if len(repair_actions) == 0:
+    extra_gate_repairs = _build_extra_repair_actions(sem_blocking_continuity)
+    repair_actions.extend(extra_gate_repairs)
+
+    all_passed = (
+        len(repair_actions) == 0
+        and chapter_gate_passed
+        and continuity_passed
+        and all(c.status == "PASS" for c in merged_checks)
+    )
+    if all_passed:
         verdict = "PASS"
         lock_state = LOCK_STATE_PASSED
         summary = judge_result.summary
     else:
         verdict = "FAIL"
         lock_state = LOCK_STATE_LOCKED
-        if det_failed_ids and judge_result.verdict == "PASS":
-            summary = f"[确定性硬核验未通过: {', '.join(det_failed_ids)}] {judge_result.summary}"
+        hard_fail_labels = list(det_failed_ids) + [
+            str(a["check_id"]) for a in extra_gate_repairs
+        ]
+        if hard_fail_labels and judge_result.verdict == "PASS":
+            summary = f"[硬门禁未通过: {', '.join(hard_fail_labels)}] {judge_result.summary}"
+        elif extra_gate_repairs:
+            extra_labels = ", ".join(str(a["check_id"]) for a in extra_gate_repairs)
+            summary = f"[附加门禁未通过: {extra_labels}] {judge_result.summary}"
         else:
             summary = judge_result.summary
 
@@ -1100,12 +1836,20 @@ def run_volume_health_check(
         report_file="",
         lock_file="",
         recorded_at=_now_shanghai_iso(),
+        chapter_gate_passed=chapter_gate_passed,
+        chapter_gate_audit=chapter_gate_audit,
+        ledger_audit=ledger_audit_summary,
+        continuity_passed=continuity_passed,
+        continuity_audit=continuity_audit_summary,
     )
     save_volume_health_result(audit_path, report)
     return report
 
 
 __all__ = [
+    "CONTINUITY_AUDIT_BATCH_SIZE",
+    "DETAILED_AUDIT_CHAPTER_THRESHOLD",
+    "LEDGER_AUDIT_BATCH_SIZE",
     "LOCK_STATE_LOCKED",
     "LOCK_STATE_PASSED",
     "VOLUME_HEALTH_CHECK_IDS",

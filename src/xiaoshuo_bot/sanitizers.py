@@ -18,7 +18,7 @@ class InvalidTweetAliasError(SanitizerError):
 @dataclass(frozen=True)
 class ComplianceViolation:
     rule_id: str
-    category: str  # MODERN_REAL_LOCATION | MODERN_REAL_ORG | SYMBOL_EVASION | RED_LINE | TWEET_ALIAS
+    category: str  # MODERN_REAL_LOCATION | MODERN_REAL_ORG | SYMBOL_EVASION | RED_LINE | TWEET_ALIAS | TEXT_HYGIENE
     severity: str  # CRITICAL | WARNING
     matched_text: str
     suggestion: str
@@ -71,6 +71,8 @@ FICTIONALIZATION_MAP: Dict[str, str] = {
     "刑警大队": "重案巡捕队",
     "刑警": "重案巡捕",
     "警察": "巡捕",
+    "警员": "巡捕",
+    "公安": "巡捕",
     "检察院": "督察署",
     "人民检察院": "督察署",
     "人民法院": "审判庭",
@@ -124,7 +126,7 @@ MODERN_REAL_ORG_PATTERNS: Tuple[Tuple[str, str, str], ...] = (
     ),
     (
         "ORG_LAW_ENFORCEMENT",
-        r"最高人民(?:法院|检察院)|最高法|最高检|人民(?:法院|检察院)|公安局|派出所|警察局|人民警察|公安干警|刑警(?:大队|支队)?|特警(?:支队)?|交警(?:大队|支队)?|国安局|警察",
+        r"最高人民(?:法院|检察院)|最高法|最高检|人民(?:法院|检察院)|公安局|派出所|警察局|人民警察|公安干警|刑警(?:大队|支队)?|特警(?:支队)?|交警(?:大队|支队)?|国安局|警察|警员|公安(?!部)",
         "现代背景禁止出现现实公检法机构及称谓，请替换为「市局巡捕 / 巡捕房 / 督察组 / 审判庭」",
     ),
 )
@@ -321,6 +323,113 @@ def scan_compliance(
     return violations
 
 
+# 5. Text hygiene & punctuation rules (收编自生产巡检，统一单章与卷末门禁)
+TEXT_HYGIENE_PATTERNS: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "HYG_META_WORD",
+        r"金手指|主角|反派|爽点|套路|工具人",
+        "正文中严禁出现网文策划元词汇（金手指/主角/反派/爽点/套路/工具人），请改写为故事内自然表述",
+    ),
+    (
+        "HYG_ASCII_PUNCT",
+        r'[,;?!"]',
+        '正文中禁止混用英文半角标点（, ; ? ! "），请替换为中文全角标点（，；？！“”）',
+    ),
+    (
+        "HYG_BRACKET",
+        r"[【】\[\]]",
+        "正文中禁止出现未授权方括号或系统框（[ ] / 【 】），请改为纯正文叙事",
+    ),
+    (
+        "HYG_CORNER_QUOTE",
+        r"[「」『』]",
+        "正文统一使用中文弯引号（“”/‘’），禁止混用直角引号「」『』",
+    ),
+)
+
+_HYG_VALID_PANEL_POLICIES = ("forbid", "allow_system_tag")
+
+
+def _find_unbalanced_quote_offset(text: str) -> int:
+    """Locate the character offset of the first unmatched left/right Chinese double quote."""
+    stack: List[int] = []
+    for idx, ch in enumerate(text):
+        if ch == "\u201c":
+            stack.append(idx)
+        elif ch == "\u201d":
+            if stack:
+                stack.pop()
+            else:
+                return idx
+    if stack:
+        return stack[0]
+    first_left = text.find("\u201c")
+    if first_left != -1:
+        return first_left
+    first_right = text.find("\u201d")
+    return first_right if first_right != -1 else 0
+
+
+def scan_text_hygiene(
+    text: str,
+    *,
+    panel_policy: str = "forbid",
+    allow_corner_quotes: bool = False,
+) -> List[ComplianceViolation]:
+    """Scan novel prose for meta-fiction leaks, ASCII punctuation, illegal brackets, corner quotes, and unbalanced quotes."""
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    if panel_policy not in _HYG_VALID_PANEL_POLICIES:
+        raise ValueError(
+            f"Unknown panel_policy {panel_policy!r}; expected one of {_HYG_VALID_PANEL_POLICIES}"
+        )
+    if not isinstance(allow_corner_quotes, bool):
+        raise TypeError("allow_corner_quotes must be a bool")
+
+    hits: List[ComplianceViolation] = []
+    for rule_id, pattern_str, hint in TEXT_HYGIENE_PATTERNS:
+        if rule_id == "HYG_CORNER_QUOTE" and allow_corner_quotes:
+            continue
+        effective_pattern = pattern_str
+        effective_hint = hint
+        if rule_id == "HYG_BRACKET" and panel_policy == "allow_system_tag":
+            effective_pattern = r"[\[\]]"
+            effective_hint = "正文中禁止出现英文方括号（[ ]），受控系统提示请使用合法【...】标签"
+        for m in re.finditer(effective_pattern, text):
+            hits.append(
+                ComplianceViolation(
+                    rule_id=rule_id,
+                    category="TEXT_HYGIENE",
+                    severity="CRITICAL",
+                    matched_text=m.group(0),
+                    suggestion=effective_hint,
+                    start=m.start(),
+                    end=m.end(),
+                )
+            )
+
+    left_quotes = text.count("\u201c")
+    right_quotes = text.count("\u201d")
+    if left_quotes != right_quotes:
+        offset = _find_unbalanced_quote_offset(text)
+        hits.append(
+            ComplianceViolation(
+                rule_id="HYG_UNBALANCED_QUOTE",
+                category="TEXT_HYGIENE",
+                severity="CRITICAL",
+                matched_text=f"“({left_quotes}) != ”({right_quotes})",
+                suggestion=(
+                    f"中文双引号数量不配对（左引号“共 {left_quotes} 个，右引号”共 {right_quotes} 个），"
+                    "请检查漏写或错配的对话引号"
+                ),
+                start=offset,
+                end=min(len(text), offset + 1),
+            )
+        )
+
+    return hits
+
+
 def fictionalize_modern_terms(text: str) -> str:
     """Deterministically replace known real modern terms using FICTIONALIZATION_MAP (longest keys first)."""
     result = text
@@ -332,6 +441,8 @@ def fictionalize_modern_terms(text: str) -> str:
             result = re.sub(r"上海(?!牌)", dst, result)
         elif src == "中国":
             result = re.sub(r"(?<![古新旧])中国(?![茶风结画红传统古代式餐医字])", dst, result)
+        elif src == "公安":
+            result = re.sub(r"公安(?!部)", dst, result)
         else:
             result = result.replace(src, dst)
     return result

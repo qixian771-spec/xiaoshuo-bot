@@ -315,26 +315,96 @@ def _judge_payload(
     }
 
 
+def _build_u5_compliant_chapter(
+    ch: int,
+    lead: str,
+    keywords: Tuple[str, ...],
+    closing: str,
+) -> str:
+    kw_str = "、".join(keywords)
+    venues = ("南桥东口牌坊旁", "旧货街西段石阶下", "古玩仓后巷青砖边", "老街茶室临窗木桌前")
+    venue = venues[(ch - 1) % len(venues)]
+    paras: List[str] = [
+        f"傍晚时分，晚霞余晖落在{venue}，{lead}",
+        f"第{ch}街口行人来往不绝，许青川把桌布抚平，逐项核验{kw_str}几处核心线索，眼神沉静而有章法。",
+        f"“第{ch}街口这桩事讲究证据闭环，谁想拿假货搪塞，当场对质便知真假。”许青川语气不急不缓。",
+        f"宋海潮立在{venue}巷侧记下第{ch}街口涉案人行踪与车牌时段，手里的黑色记录本很快添满三条关键证言。",
+    ]
+    for idx in range(1, 26):
+        code = ch * 100 + idx
+        if idx % 4 == 1:
+            paras.append(
+                f"推进到第{idx}轮核查时，许青川在{venue}桌灯下检视编号{code}的旧物纹路，"
+                f"借着{keywords[0]}细节拆解出货源流向，确认对方早在三天前便暗中调换了账目封条。"
+            )
+        elif idx % 4 == 2:
+            paras.append(
+                f"“少拿编号{code}的陈年旧单吓唬人，我不过路过看看热闹。”涉案人喉结滚动，手指紧攥布包提手。"
+            )
+        elif idx % 4 == 3:
+            paras.append(
+                f"围观街坊议论渐起，宋海潮当众比对编号{code}的过磅回执与监控画面，"
+                f"将{kw_str}对应的物证逐件登记入册，原本含糊的供述顿时露出破绽。"
+            )
+        else:
+            paras.append(
+                f"顺着{venue}拐角排水沟继续摸排，办案人员查获第{code}号夹层封袋，"
+                f"里面夹着半张残缺货运联单，与摊前查验出的印痕吻合无误。"
+            )
+    paras.append(closing)
+    return "\n\n".join(paras)
+
+
+def _sync_u5_repaired_chapter(out_dir: Path, chapter: int, text: str) -> None:
+    """Update chapter text together with its meta.json and end-of-volume snapshot hash."""
+    import hashlib
+
+    ch_path = out_dir / "chapters" / f"chapter_{chapter:04d}.txt"
+    ch_path.write_text(text, encoding="utf-8")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    meta_path = out_dir / "chapters" / f"chapter_{chapter:04d}.meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["body"] = text
+        meta["sha256"] = digest
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    snap_path = out_dir / "snapshots" / f"chapter_{chapter:04d}_after.json"
+    if snap_path.is_file():
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        hashes = snap.get("chapter_hashes")
+        if isinstance(hashes, dict):
+            hashes[str(chapter)] = digest
+        snap_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _clean_writer_text(req: LLMRequest) -> str:
     ch = req.chapter
     if ch == 1:
-        return (
-            "第1章雨夜南桥夜市，许青川擦拭因果秤与那枚缺了一钱的铜砝码，"
-            "当场算卦观气拆穿假玉局，引出夜市首案线索编号101。"
+        return _build_u5_compliant_chapter(
+            1,
+            "许青川擦拭因果秤与那枚缺了一钱的铜砝码，当场算卦观气拆穿假玉局，引出夜市首案线索编号101。",
+            ("铜砝码", "因果秤", "算卦", "观气", "夜市"),
+            "暮色渐深，许青川收起铜砝码放回木盒，盯住古玩街尽头亮起的旧仓房灯影。",
         )
     if ch == 2:
-        return (
-            "第2章夜摊直播连麦，许青川在古玩街暗格发现二十年前的同模印章，"
-            "顺着观气线索锁住钱万顺的销赃渠道，案号202。"
+        return _build_u5_compliant_chapter(
+            2,
+            "夜摊直播连麦正热，许青川在古玩街暗格发现二十年前的同模印章，顺着观气线索锁住钱万顺的销赃渠道，案号202。",
+            ("同模印章", "直播", "观气", "夜市"),
+            "连麦画面定格在印章底纹，宋海潮立刻带人封锁旧玉器行前后通道。",
         )
     if ch == 3:
-        return (
-            "第3章地下夹层收网，宋海潮带队刑拘钱万顺，许青川算卦通缉线索落地，"
-            "旧木牌与新直播间钩子齐发，顺利收束第一卷，编号303。"
+        return _build_u5_compliant_chapter(
+            3,
+            "地下夹层收网顺利完成，宋海潮带队控制钱万顺并封存账册，许青川算卦通缉线索落地，旧木牌与新直播间钩子齐发，编号303。",
+            ("算卦", "通缉", "直播", "旧木牌"),
+            "卷末风声微凉，一份盖着省城旧宅印记的转运单悄然滑出档案袋，指向下一卷风波。",
         )
-    return (
-        f"第{ch}章老街茶室直播间启幕，许青川携因果秤与何小满连麦算卦打假，"
-        f"开启第二卷全新副本，独立场景编号{ch * 97}。"
+    return _build_u5_compliant_chapter(
+        ch,
+        f"老街茶室直播间正式启幕，许青川携因果秤与何小满连麦算卦打假，开启第二卷全新副本，独立场景编号{ch * 97}。",
+        ("因果秤", "算卦", "直播", "夜市"),
+        f"茶烟袅袅，第{ch}章的新线索已被白板逐条标红，下一场对质近在眼前。",
     )
 
 
@@ -608,11 +678,13 @@ class TestU5EngineVolumeHealthGate(unittest.TestCase):
                     assert_previous_volume_unlocked(out_dir / "audit", 2)
 
                 # Step 4: Repair ch 3 text cleanly & flip judge verdict to PASS -> CLI returns 0 with --json & unlocks!
-                ch3_path.write_text(
-                    "第3章地下夹层收网，宋海潮带队刑拘钱万顺，许青川算卦通缉线索彻底闭环，"
-                    "卷末抛出省城旧宅铜砝码新悬念，编号303。",
-                    encoding="utf-8",
+                repaired_ch3 = _build_u5_compliant_chapter(
+                    3,
+                    "地下夹层收网落定，宋海潮带队控制钱万顺，许青川算卦通缉线索彻底闭环，卷末抛出省城旧宅铜砝码新悬念，编号303。",
+                    ("算卦", "通缉", "直播", "铜砝码"),
+                    "暮色尽头，省城旧宅那枚刻有暗记的铜砝码传书而至，彻底点亮第二卷主线。",
                 )
+                _sync_u5_repaired_chapter(out_dir, 3, repaired_ch3)
                 server_verdict["fail_id"] = None
 
                 stdout_pass = io.StringIO()
@@ -1061,9 +1133,11 @@ class TestU5EngineVolumeHealthGate(unittest.TestCase):
 
             def _gen_two_vols(req: LLMRequest) -> str:
                 if req.chapter == 4:
-                    return (
-                        "第4章老街茶室直播间连麦，许青川端起因果秤算卦观气，"
-                        "老太递出半张褪色渡轮船票，案号404。"
+                    return _build_u5_compliant_chapter(
+                        4,
+                        "老街茶室直播间连麦启幕，许青川端起因果秤算卦观气，老太递出半张褪色渡轮船票，案号404。",
+                        ("渡轮船票", "因果秤", "算卦", "观气", "直播"),
+                        "暮色降临，半张褪色渡轮船票被放进证物夹，第二卷悬案就此展开。",
                     )
                 return _clean_writer_text(req)
 

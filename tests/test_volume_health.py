@@ -224,16 +224,75 @@ def _clean_snapshot_for_volume(
 
 def _clean_chapters(start_ch: int, count: int) -> List[Tuple[int, str]]:
     kws = ("算卦", "因果秤", "观气", "夜市", "直播", "通缉")
+    venues = (
+        "南桥巷口老槐树下",
+        "江滨石阶长廊边",
+        "旧书摊拐角青石板旁",
+        "茶寮檐下竹帘前",
+        "渡口货运站外石墩侧",
+        "古玩街东口红灯笼下",
+        "药铺后院青砖井边",
+        "铁桥引道石栏杆前",
+    )
+    items = (
+        "青花缺口茶碗",
+        "半截红漆算盘",
+        "褪色棉布包袱",
+        "黄铜锁头钥匙",
+        "牛皮纸旧账页",
+        "折角轮渡船票",
+        "黑漆木匣暗扣",
+        "粗麻绳捆扎旧簿",
+    )
     out: List[Tuple[int, str]] = []
     for offset in range(count):
         ch = start_ch + offset
         kw1 = kws[offset % len(kws)]
         kw2 = kws[(offset + 2) % len(kws)]
-        text = (
-            f"第{ch}章夜色沉沉，许青川在街口亮出{kw1}木牌，借{kw2}线索当场点破涉案物证编号{ch * 17}。\n"
-            f"宋海潮随即带队核验第{ch}号现场笔录，整段推理严密闭环。"
+        kw3 = kws[(offset + 4) % len(kws)]
+        venue = venues[offset % len(venues)]
+        prop = items[offset % len(items)]
+        paras: List[str] = [
+            (
+                f"夜风掠过{venue}，许青川把那块磨出温润木纹的旧木牌稳稳立在折叠桌角，"
+                f"顺手点亮摊前暖黄灯串，借着{kw1}规矩定下今晚第{ch}场看事的先后次序。"
+            ),
+            (
+                f"巷口人流渐密，几名刚下班的街坊围拢过来打听{kw2}门道，人群后方站着一名提着{prop}的中年客，"
+                f"袖口沾着未干的河泥，神情紧绷却始终不肯上前一步。"
+            ),
+            f"“摊主，第{ch}号签还能不能加塞算一趟失物去向？”那人压低嗓音问，指节抵着布袋边沿发白。",
+            (
+                f"许青川抬眼扫过对方眉宇与鞋尖泥渍，慢条斯理翻开账册登记第{ch * 17}号凭证："
+                f"“规矩写得明白，先讲清来处，再论这件{prop}沾的是哪条暗线。”"
+            ),
+        ]
+        for step in range(1, 25):
+            code = ch * 100 + step
+            if step % 4 == 1:
+                paras.append(
+                    f"第{step}回盘问落定在{venue}东侧石阶，许青川将编号{code}的纸签压在桌角，"
+                    f"指出那名来客昨夜曾绕行老货运巷，鞋跟缝隙里还夹着青灰石灰末与潮湿草屑，"
+                    f"与{kw1}摊前留下的旧脚印尺寸丝毫不差。"
+                )
+            elif step % 4 == 2:
+                paras.append(
+                    f"“你胡扯什么，第{code}趟早班渡船我根本没坐过。”来客脸色发青，下意识把{prop}往身后缩了半寸。"
+                )
+            elif step % 4 == 3:
+                paras.append(
+                    f"宋海潮从街角暗影里缓步走出，翻开黑色硬壳记录本核对第{code}号监控截图与车牌时段，"
+                    f"沉声报出沿江三个卡口的通行记录，把对方编造的行踪拆得干干净净，顺带锁住{kw3}线人留下的转账回执。"
+                )
+            else:
+                paras.append(
+                    f"围观摊贩纷纷举起手机拍下现场对质，热议声顺着巷口传开，许青川收起旧木牌边沿的木签，"
+                    f"沿着{kw2}线索继续向下推演第{code}笔旧账去向，整条物证链在灯火下严密闭合，不留半分漏洞。"
+                )
+        paras.append(
+            f"收摊前，宋海潮将第{ch}号现场笔录归档封袋，许青川吹灭桌角小灯，望向江雾深处亮起的下一盏路标。"
         )
-        out.append((ch, text))
+        out.append((ch, "\n\n".join(paras)))
     return out
 
 

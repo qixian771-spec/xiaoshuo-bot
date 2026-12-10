@@ -711,6 +711,11 @@ def collect_blueprint_scene_errors(
                     errors.append(
                         f"{ch_label}: ledger_mutations[{m_idx}] delta must be a finite number"
                     )
+                elif float(lm["delta"]) != 0.0 and not _nonempty_str(lm.get("reason")):
+                    errors.append(
+                        f"{ch_label}: ledger_mutations[{m_idx}] non-zero delta ({lm['delta']}) "
+                        f"requires a non-empty 'reason' explaining the concrete in-chapter event"
+                    )
                 if "breakthrough" in lm and not isinstance(lm["breakthrough"], bool):
                     errors.append(
                         f"{ch_label}: ledger_mutations[{m_idx}] breakthrough must be a boolean"
@@ -1358,7 +1363,10 @@ def _build_blueprint_expansion_prompts(
         "6. pov_character、active_characters、active_assets、style_profile_ids 必须全部取自下方项目已有 id，"
         "且 pov_character 必须在 active_characters 中；严禁将已死亡或前卷已退场角色放入 active_characters 实时施动。\n"
         "7. 同一 location_id（含与前序章衔接）绝对不可连续超过 2 章；连续 emotion_polarity='suppress' 绝对不可超过 2 章。\n"
-        "8. 数值守卫：bounded_realistic 账本键累计余额绝对不得超过 hard_max；任何账本键变动后余额绝对不得小于 0。\n"
+        "8. 数值守卫与账实对齐：bounded_realistic 账本键累计余额绝对不得超过 hard_max；任何账本键变动后余额绝对不得小于 0。"
+        "凡 delta != 0 的 ledger_mutations 项必须填写非空具体 reason 说明本章真实发生事件；"
+        "正文未实际发生收款/支出/网络传播/阴债核销的章节，严禁机械填写非零 cash/followers/yin_debt 增量（直接写 []），"
+        "亦严禁将‘明天转/延后到账/被拒收’的金额计入本章入账。\n"
         "9. public_title 严禁带「第X章/回/节」前缀；character_mutations 可使用非空 role 同步推进 current_role。\n"
         "10. 严格遵循以下 JSON 格式样例：\n"
         f"{json.dumps(_BLUEPRINT_SCENES_JSON_EXAMPLE, ensure_ascii=False, indent=2)}"
