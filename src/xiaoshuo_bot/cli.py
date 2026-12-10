@@ -1398,12 +1398,10 @@ def _build_workbuddy_slot_provider(
     return router.as_provider(role), upstream_model
 
 
-def _cmd_pilot(args: argparse.Namespace) -> int:
-    chapters = _parse_chapters_arg(args.chapters)
-    case_summaries = load_case_summaries(args.case_summaries)
-    wb_catalog = _build_pilot_workbuddy_catalog(args)
-
-    out_dir = Path(args.out).resolve()
+def _build_cli_usage_ledger(
+    args: argparse.Namespace,
+    default_ledger_path: str | Path,
+) -> UsageBudgetLedger:
     budget_raw = getattr(args, "daily_budget_limit", None)
     if budget_raw is None:
         env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
@@ -1421,12 +1419,21 @@ def _cmd_pilot(args: argparse.Namespace) -> int:
     ledger_path = _resolve_env_or_arg(
         getattr(args, "ledger_path", None),
         "XIAOSHUO_LEDGER_PATH",
-    ) or str(out_dir / "pilot_usage_ledger.json")
-    ledger = UsageBudgetLedger(
+    ) or str(default_ledger_path)
+    return UsageBudgetLedger(
         daily_budget_limit=budget_limit,
         daily_chapter_limit=chapter_limit,
         state_path=ledger_path,
     )
+
+
+def _cmd_pilot(args: argparse.Namespace) -> int:
+    chapters = _parse_chapters_arg(args.chapters)
+    case_summaries = load_case_summaries(args.case_summaries)
+    wb_catalog = _build_pilot_workbuddy_catalog(args)
+
+    out_dir = Path(args.out).resolve()
+    ledger = _build_cli_usage_ledger(args, out_dir / "pilot_usage_ledger.json")
 
     judge_slot = str(args.judge or "").strip()
     judge_provider, judge_upstream = _build_workbuddy_slot_provider(
@@ -1755,85 +1762,12 @@ def _cmd_volume_check(args: argparse.Namespace) -> int:
             raise ValueError("--core-keywords must contain at least one non-empty keyword.")
         core_keywords = parsed_kw
 
-    wb_catalog = WorkBuddyModelCatalog.from_env(
-        overrides={
-            WORKBUDDY_SLOT_HY4_FLASH: getattr(args, "workbuddy_hy4_flash", None),
-            WORKBUDDY_SLOT_HY4: getattr(args, "workbuddy_hy4", None),
-            WORKBUDDY_SLOT_DEEPSEEK_V4_1_FLASH: getattr(args, "workbuddy_deepseek_v4_1_flash", None),
-            WORKBUDDY_SLOT_MIMO_V2_6_PRO: getattr(args, "workbuddy_mimo_v2_6_pro", None),
-        }
-    )
-
-    judge_slot = str(getattr(args, "judge_slot", None) or "").strip()
-    explicit_model = str(getattr(args, "model", None) or "").strip()
-    provider_name = str(getattr(args, "provider", "openai") or "openai").strip().lower()
-
     out_dir = Path(args.output_dir).resolve()
-    judge_provider: Optional[LLMProvider] = None
-    judge_model: Optional[str] = None
-
-    def _build_vc_ledger() -> UsageBudgetLedger:
-        budget_raw = getattr(args, "daily_budget_limit", None)
-        if budget_raw is None:
-            env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
-            budget_limit = float(env_budget) if env_budget else None
-        else:
-            budget_limit = float(budget_raw)
-        chapter_raw = getattr(args, "daily_chapter_limit", None)
-        if chapter_raw is None:
-            env_chap = os.environ.get("XIAOSHUO_DAILY_CHAPTER_LIMIT", "").strip()
-            chapter_limit = int(env_chap) if env_chap else None
-        else:
-            chapter_limit = int(chapter_raw)
-        ledger_path = _resolve_env_or_arg(
-            getattr(args, "ledger_path", None),
-            "XIAOSHUO_LEDGER_PATH",
-        ) or str(out_dir / "audit" / "volume_check_usage_ledger.json")
-        return UsageBudgetLedger(
-            daily_budget_limit=budget_limit,
-            daily_chapter_limit=chapter_limit,
-            state_path=ledger_path,
-        )
-
-    if judge_slot:
-        if wb_catalog is None:
-            raise LLMConfigurationError(
-                "--judge-slot requires WorkBuddy model catalog configuration "
-                "(set WORKBUDDY_MODEL_* environment variables or --workbuddy-* flags)."
-            )
-        judge_provider, judge_model = _build_workbuddy_slot_provider(
-            args,
-            judge_slot,
-            role="critic",
-            catalog=wb_catalog,
-            ledger=_build_vc_ledger(),
-        )
-    elif wb_catalog is not None and not explicit_model and provider_name == "openai":
-        strong_model = wb_catalog.strong_planner_model()
-        slot_map = wb_catalog.slot_to_model()
-        strong_slot = next(
-            (slot for slot, model_id in slot_map.items() if model_id == strong_model),
-            WORKBUDDY_SLOT_MIMO_V2_6_PRO,
-        )
-        judge_provider, judge_model = _build_workbuddy_slot_provider(
-            args,
-            strong_slot,
-            role="critic",
-            catalog=wb_catalog,
-            ledger=_build_vc_ledger(),
-        )
-    else:
-        judge_provider = _build_text_provider(args)
-        vendor_prefix = "ANTHROPIC" if provider_name == "anthropic" else "OPENAI"
-        judge_model = (
-            _resolve_env_or_arg(
-                getattr(args, "model", None),
-                "XIAOSHUO_MODEL",
-                f"{vendor_prefix}_MODEL",
-            )
-            or str(getattr(judge_provider, "model", "") or "").strip()
-            or None
-        )
+    judge_provider, judge_model = _resolve_cli_judge_provider(
+        args,
+        out_dir,
+        ledger_filename="volume_check_usage_ledger.json",
+    )
 
     try:
         report = execute_volume_check(
@@ -1864,6 +1798,7 @@ def _resolve_cli_judge_provider(
     *,
     ledger_filename: str,
     explicit_model_attr: str = "model",
+    ledger: Optional[UsageBudgetLedger] = None,
 ) -> Tuple[LLMProvider, Optional[str]]:
     wb_catalog = WorkBuddyModelCatalog.from_env(
         overrides={
@@ -1878,28 +1813,10 @@ def _resolve_cli_judge_provider(
     explicit_model = str(getattr(args, explicit_model_attr, None) or "").strip()
     provider_name = str(getattr(args, "provider", "openai") or "openai").strip().lower()
 
-    def _build_ledger() -> UsageBudgetLedger:
-        budget_raw = getattr(args, "daily_budget_limit", None)
-        if budget_raw is None:
-            env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
-            budget_limit = float(env_budget) if env_budget else None
-        else:
-            budget_limit = float(budget_raw)
-        chapter_raw = getattr(args, "daily_chapter_limit", None)
-        if chapter_raw is None:
-            env_chap = os.environ.get("XIAOSHUO_DAILY_CHAPTER_LIMIT", "").strip()
-            chapter_limit = int(env_chap) if env_chap else None
-        else:
-            chapter_limit = int(chapter_raw)
-        ledger_path = _resolve_env_or_arg(
-            getattr(args, "ledger_path", None),
-            "XIAOSHUO_LEDGER_PATH",
-        ) or str(out_dir / "audit" / ledger_filename)
-        return UsageBudgetLedger(
-            daily_budget_limit=budget_limit,
-            daily_chapter_limit=chapter_limit,
-            state_path=ledger_path,
-        )
+    def _get_ledger() -> UsageBudgetLedger:
+        if ledger is not None:
+            return ledger
+        return _build_cli_usage_ledger(args, out_dir / "audit" / ledger_filename)
 
     if judge_slot:
         if wb_catalog is None:
@@ -1912,7 +1829,7 @@ def _resolve_cli_judge_provider(
             judge_slot,
             role="critic",
             catalog=wb_catalog,
-            ledger=_build_ledger(),
+            ledger=_get_ledger(),
         )
     if wb_catalog is not None and not explicit_model and provider_name == "openai":
         strong_model = wb_catalog.strong_planner_model()
@@ -1926,7 +1843,7 @@ def _resolve_cli_judge_provider(
             strong_slot,
             role="critic",
             catalog=wb_catalog,
-            ledger=_build_ledger(),
+            ledger=_get_ledger(),
         )
 
     orig_model = getattr(args, "model", None)
@@ -2231,28 +2148,16 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     judge_provider: Optional[LLMProvider] = None
     judge_obj: Optional[PairwiseJudge] = None
 
-    def _build_repair_ledger() -> UsageBudgetLedger:
-        budget_raw = getattr(args, "daily_budget_limit", None)
-        if budget_raw is None:
-            env_budget = os.environ.get("XIAOSHUO_DAILY_BUDGET_LIMIT", "").strip()
-            budget_limit = float(env_budget) if env_budget else None
-        else:
-            budget_limit = float(budget_raw)
-        chapter_raw = getattr(args, "daily_chapter_limit", None)
-        if chapter_raw is None:
-            env_chap = os.environ.get("XIAOSHUO_DAILY_CHAPTER_LIMIT", "").strip()
-            chapter_limit = int(env_chap) if env_chap else None
-        else:
-            chapter_limit = int(chapter_raw)
-        ledger_path = _resolve_env_or_arg(
-            getattr(args, "ledger_path", None),
-            "XIAOSHUO_LEDGER_PATH",
-        ) or str(out_dir / "audit" / "repair_usage_ledger.json")
-        return UsageBudgetLedger(
-            daily_budget_limit=budget_limit,
-            daily_chapter_limit=chapter_limit,
-            state_path=ledger_path,
-        )
+    shared_repair_ledger: Optional[UsageBudgetLedger] = None
+
+    def _get_repair_ledger() -> UsageBudgetLedger:
+        nonlocal shared_repair_ledger
+        if shared_repair_ledger is None:
+            shared_repair_ledger = _build_cli_usage_ledger(
+                args,
+                out_dir / "audit" / "repair_usage_ledger.json",
+            )
+        return shared_repair_ledger
 
     try:
         if need_writer:
@@ -2264,7 +2169,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
                     eff_writer_slot,
                     role="writer",
                     catalog=wb_catalog,
-                    ledger=_build_repair_ledger(),
+                    ledger=_get_repair_ledger(),
                 )
             elif writer_slot:
                 if wb_catalog is None:
@@ -2276,7 +2181,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
                     writer_slot,
                     role="writer",
                     catalog=wb_catalog,
-                    ledger=_build_repair_ledger(),
+                    ledger=_get_repair_ledger(),
                 )
             else:
                 orig_model = getattr(args, "model", None)
@@ -2298,6 +2203,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
                 out_dir,
                 ledger_filename="repair_usage_ledger.json",
                 explicit_model_attr="judge_model" if getattr(args, "judge_model", None) else "model",
+                ledger=_get_repair_ledger(),
             )
             resolved_writer_for_judge = writer_model_name
             if not resolved_writer_for_judge:
