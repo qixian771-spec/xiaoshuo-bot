@@ -60,6 +60,13 @@ from .llm import (
 )
 from .loader import load_project
 from .models import ChapterArtifact, resolve_chapter_path
+from .outline_gate import (
+    OutlineGateReport,
+    OutlineRepetitionGateError,
+    find_forbidden_outline_judge_model_reason,
+    run_outline_gate,
+    validate_outline_judge,
+)
 from .pilot import load_case_summaries, parse_chapters_arg, run_pilot
 from .planner import AutoNovelPlanner
 from .repair import (
@@ -2292,6 +2299,191 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     return REPAIR_EXIT_OK
 
 
+def execute_outline_check(
+    *,
+    project_dir: str | Path,
+    volume: int,
+    output_dir: Optional[str | Path] = None,
+    blueprint_path: Optional[str | Path] = None,
+    writer_model: Optional[str] = None,
+    judge: Optional[PairwiseJudge] = None,
+    judge_provider: Optional[LLMProvider] = None,
+    judge_model: Optional[str] = None,
+    allowed_judge_models: Optional[Sequence[str]] = None,
+) -> OutlineGateReport:
+    """Run deterministic (+ optional strong-judge cross-family) anti-repetition check on a volume outline."""
+    if isinstance(volume, bool) or not isinstance(volume, int) or volume < 1:
+        raise ValueError(f"volume must be an int >= 1, got {volume!r}.")
+
+    proj_path = Path(project_dir).resolve()
+    project = load_project(proj_path)
+
+    blueprint = None
+    if blueprint_path is not None and str(blueprint_path).strip():
+        bp_path = Path(blueprint_path).resolve()
+        if not bp_path.is_file():
+            raise FileNotFoundError(f"Blueprint file does not exist: '{bp_path}'.")
+        blueprint = load_blueprint(bp_path)
+    else:
+        default_bp = proj_path / "blueprint.yaml"
+        if default_bp.is_file():
+            blueprint = load_blueprint(default_bp)
+
+    audit_dir: Optional[Path] = None
+    out_path: Optional[Path] = None
+    if output_dir is not None and str(output_dir).strip():
+        out_path = Path(output_dir).resolve()
+        audit_dir = out_path / "audit"
+
+    effective_judge: Optional[PairwiseJudge] = None
+    if judge is not None:
+        validate_outline_judge(judge, allowed_models=allowed_judge_models)
+        effective_judge = judge
+    elif judge_provider is not None:
+        resolved_judge_model = str(
+            judge_model or getattr(judge_provider, "model", "") or ""
+        ).strip()
+        if not resolved_judge_model:
+            raise LLMConfigurationError(
+                "Missing judge_model for outline-check strong-model precheck; "
+                "specify --model, --judge-slot, or configure the WorkBuddy model catalog."
+            )
+        forbidden_reason = find_forbidden_outline_judge_model_reason(resolved_judge_model)
+        if forbidden_reason is not None:
+            raise LLMConfigurationError(
+                f"Forbidden outline-check judge model {resolved_judge_model!r}: {forbidden_reason}"
+            )
+
+        resolved_writer_model = (
+            str(writer_model).strip()
+            if writer_model is not None and str(writer_model).strip()
+            else ""
+        )
+        if not resolved_writer_model and out_path is not None:
+            chapters_dir = out_path / "chapters"
+            if chapters_dir.is_dir():
+                vol_scenes = [s for s in project.scenes if s.volume == volume]
+                if vol_scenes:
+                    resolved_writer_model = _resolve_volume_writer_model(
+                        chapters_dir,
+                        max(s.chapter for s in vol_scenes),
+                        explicit_writer_model=None,
+                    )
+        if not resolved_writer_model:
+            raise LLMConfigurationError(
+                "Missing --writer-model for outline-check cross-family strong-judge verification; "
+                "refusing to guess writer_model."
+            )
+
+        effective_judge = PairwiseJudge(
+            judge_provider,
+            judge_model=resolved_judge_model,
+            writer_model=resolved_writer_model,
+        )
+        validate_outline_judge(effective_judge, allowed_models=allowed_judge_models)
+
+    return run_outline_gate(
+        project,
+        volume=volume,
+        blueprint=blueprint,
+        judge=effective_judge,
+        audit_dir=audit_dir,
+        allowed_judge_models=allowed_judge_models,
+    )
+
+
+def _format_outline_gate_table(report: OutlineGateReport) -> str:
+    lines: List[str] = [
+        f"=== 卷大纲反重复门禁报告 · 第 {report.volume_index} 卷《{report.volume_title}》"
+        f"（共 {report.chapter_count} 章：{report.chapter_range}） ===",
+        f"结论: {report.verdict} | 状态: {report.lock_state} | "
+        f"P0={report.p0_count} P1={report.p1_count} P2={report.p2_count}",
+        f"大纲指纹: {report.outline_sha256[:16]} | 强模型预审: "
+        + (f"{report.judge_model} (vs {report.writer_model})" if report.judge_used else "未启用（纯确定性 0-token）"),
+        "-" * 100,
+        f"{'级别':<4} | {'规则 ID':<32} | {'涉及章号':<18} | 证据",
+        "-" * 100,
+    ]
+    if not report.findings:
+        lines.append("PASS | (无违规项)                       | -                  | 确定性与结构反重复检查全部通过")
+    else:
+        for item in report.findings:
+            chs_str = ",".join(str(c) for c in item.chapters) if item.chapters else "-"
+            if len(chs_str) > 18:
+                chs_str = chs_str[:15] + "..."
+            lines.append(
+                f"{item.severity:<4} | {item.rule_id:<32} | {chs_str:<18} | {item.evidence}"
+            )
+            if item.repair_hint:
+                lines.append(f"     | {'-> 修复建议':<32} | {'':<18} | {item.repair_hint}")
+    lines.extend(
+        [
+            "-" * 100,
+            f"总结: {report.summary}",
+        ]
+    )
+    if report.report_file:
+        lines.append(f"报告文件: {report.report_file}")
+    if report.lock_file:
+        lines.append(f"锁表文件: {report.lock_file}")
+    return "\n".join(lines)
+
+
+def _cmd_outline_check(args: argparse.Namespace) -> int:
+    if isinstance(args.volume, bool) or not isinstance(args.volume, int) or args.volume < 1:
+        raise ValueError(f"--volume must be an int >= 1, got {args.volume!r}.")
+
+    explicit_model = str(getattr(args, "model", None) or "").strip()
+    if explicit_model:
+        forbidden_reason = find_forbidden_outline_judge_model_reason(explicit_model)
+        if forbidden_reason is not None:
+            raise LLMConfigurationError(
+                f"Forbidden outline-check judge model {explicit_model!r}: {forbidden_reason}"
+            )
+
+    judge_slot = str(getattr(args, "judge_slot", None) or "").strip()
+    with_judge = bool(getattr(args, "with_judge", False))
+    base_url_arg = str(getattr(args, "base_url", None) or "").strip()
+    use_judge = bool(with_judge or judge_slot or explicit_model or base_url_arg)
+
+    raw_out = getattr(args, "output_dir", None)
+    out_dir: Optional[Path] = (
+        Path(raw_out).resolve()
+        if raw_out is not None and str(raw_out).strip()
+        else None
+    )
+
+    judge_provider: Optional[LLMProvider] = None
+    judge_model: Optional[str] = None
+    if use_judge:
+        ledger_root = out_dir if out_dir is not None else (Path(tempfile.gettempdir()) / "xiaoshuo_bot_outline_check")
+        judge_provider, judge_model = _resolve_cli_judge_provider(
+            args,
+            ledger_root,
+            ledger_filename="outline_check_usage_ledger.json",
+        )
+
+    try:
+        report = execute_outline_check(
+            project_dir=args.project,
+            volume=args.volume,
+            output_dir=out_dir,
+            blueprint_path=getattr(args, "blueprint", None),
+            writer_model=getattr(args, "writer_model", None),
+            judge_provider=judge_provider,
+            judge_model=judge_model,
+        )
+    finally:
+        if judge_provider is not None and hasattr(judge_provider, "close"):
+            judge_provider.close()
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_outline_gate_table(report))
+    return 0 if report.passed else 2
+
+
 def _add_provider_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--provider",
@@ -2806,6 +2998,44 @@ def build_parser() -> argparse.ArgumentParser:
     _add_provider_args(p_rep)
     _add_workbuddy_and_budget_args(p_rep)
     p_rep.set_defaults(func=_cmd_repair)
+
+    p_og = sub.add_parser(
+        "outline-check",
+        help="Run deterministic (+ optional cross-family strong-judge) volume outline anti-repetition gate",
+    )
+    p_og.add_argument(
+        "--project",
+        default=".",
+        help="Path to novel project directory (default: current directory)",
+    )
+    p_og.add_argument("--volume", type=int, required=True, help="Volume index (>= 1) to audit")
+    p_og.add_argument(
+        "--output",
+        "--output-dir",
+        dest="output_dir",
+        help="Optional output directory to persist audit/outline_gate_vXXXX.json and outline_gate_locks.json",
+    )
+    p_og.add_argument(
+        "--blueprint",
+        help="Optional path to blueprint.yaml (defaults to <project>/blueprint.yaml when present)",
+    )
+    p_og.add_argument(
+        "--with-judge",
+        action="store_true",
+        help="Enable optional cross-family strong-model arc precheck (strictly bans wb/hy4std)",
+    )
+    p_og.add_argument(
+        "--writer-model",
+        help="Writer model ID for cross-family judge isolation (required when strong-model judge is enabled)",
+    )
+    p_og.add_argument(
+        "--judge-slot",
+        help="Optional WorkBuddy slot name for cross-family strong judge (e.g. mimo_v2_6_pro)",
+    )
+    p_og.add_argument("--json", action="store_true", help="Print full OutlineGateReport as JSON")
+    _add_provider_args(p_og)
+    _add_workbuddy_and_budget_args(p_og)
+    p_og.set_defaults(func=_cmd_outline_check)
 
     return parser
 

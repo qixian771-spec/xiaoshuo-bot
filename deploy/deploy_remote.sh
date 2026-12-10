@@ -390,6 +390,7 @@ cloud_tests=(
   tests/test_r6_arc_review_enforcement.py
   tests/test_r7_repair_flow_e2e.py
   tests/test_usage_ledger_sharing.py
+  tests/test_outline_repetition_gate.py
 )
 
 for tf in "${cloud_tests[@]}"; do

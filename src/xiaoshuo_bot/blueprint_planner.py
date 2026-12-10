@@ -18,6 +18,7 @@ from .blueprint import (
     load_blueprint,
 )
 from .checker import HOOK_DEFLATING_ENDING_PATTERNS
+from .judge import PairwiseJudge
 from .llm.base import LLMConfigurationError, LLMProvider, LLMRequest
 from .llm.router import RoleModelRouter
 from .loader import load_project
@@ -30,6 +31,13 @@ from .models import (
     NovelProject,
     ProjectValidationError,
     WorldStateSnapshot,
+)
+from .outline_gate import (
+    OutlineGateReport,
+    OutlineRepetitionGateError,
+    evaluate_volume_outline,
+    save_outline_gate_result,
+    validate_outline_judge,
 )
 from .planner import (
     PlannerError,
@@ -137,9 +145,10 @@ class BlueprintExpansionResult:
     outline_path: Path
     attempts_used: int
     planner_model: str = ""
+    outline_gate_verdict: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "volume_index": self.volume_index,
             "start_chapter": self.start_chapter,
             "end_chapter": self.end_chapter,
@@ -148,6 +157,9 @@ class BlueprintExpansionResult:
             "attempts_used": self.attempts_used,
             "planner_model": self.planner_model,
         }
+        if self.outline_gate_verdict:
+            payload["outline_gate_verdict"] = self.outline_gate_verdict
+        return payload
 
 
 def _is_strict_finite_number(value: Any) -> bool:
@@ -1368,7 +1380,9 @@ def _build_blueprint_expansion_prompts(
         "正文未实际发生收款/支出/网络传播/阴债核销的章节，严禁机械填写非零 cash/followers/yin_debt 增量（直接写 []），"
         "亦严禁将‘明天转/延后到账/被拒收’的金额计入本章入账。\n"
         "9. public_title 严禁带「第X章/回/节」前缀；character_mutations 可使用非空 role 同步推进 current_role。\n"
-        "10. 严格遵循以下 JSON 格式样例：\n"
+        "10. 大纲反重复红线：严禁连续多章或在卷内高频复用同一案件类型、同一破局手段（如相面三步+袖口老茧微物证+当众戴铐）、"
+        "同一打脸套路或把常驻搭档写成纯望风/堵口/拍照工具人；换卷后严禁复刻前卷核心套路与主地图。\n"
+        "11. 严格遵循以下 JSON 格式样例：\n"
         f"{json.dumps(_BLUEPRINT_SCENES_JSON_EXAMPLE, ensure_ascii=False, indent=2)}"
     )
 
@@ -1484,8 +1498,15 @@ def expand_blueprint_chapters(
     editorial_notes: str = "",
     audit_dir: Optional[str | Path] = None,
     require_prev_volume_health: bool = True,
+    outline_judge: Optional[PairwiseJudge] = None,
 ) -> BlueprintExpansionResult:
-    """Expand a single-volume chapter span from BookBlueprint into project outline with strict verification."""
+    """Expand a single-volume chapter span from BookBlueprint into project outline with strict verification.
+
+    The volume outline anti-repetition gate is ALWAYS enabled (no disable switch): candidate scenes
+    producing P0/P1 structural repetition findings are rejected back into the planner retry loop,
+    and if retries exhaust with blocking outline repetition defects, ``OutlineRepetitionGateError``
+    is raised without touching the on-disk outline file.
+    """
     if not isinstance(provider, (LLMProvider, RoleModelRouter)):
         raise LLMConfigurationError(
             f"provider must be RoleModelRouter or LLMProvider, got {type(provider).__name__}"
@@ -1496,6 +1517,8 @@ def expand_blueprint_chapters(
         raise ValueError(
             f"require_prev_volume_health must be a bool, got {require_prev_volume_health!r}"
         )
+    if outline_judge is not None:
+        validate_outline_judge(outline_judge)
     if audit_dir is not None:
         if isinstance(audit_dir, str):
             if not audit_dir.strip():
@@ -1583,8 +1606,30 @@ def expand_blueprint_chapters(
         )
 
     existing_before = [s for s in sorted(project.scenes, key=lambda sc: sc.chapter) if s.chapter < start_chapter]
+    existing_in_volume = [
+        s
+        for s in sorted(project.scenes, key=lambda sc: sc.chapter)
+        if volume.chapter_start <= s.chapter <= volume.chapter_end
+        and not (start_chapter <= s.chapter <= end_chapter)
+    ]
+    prev_volume_spec: Optional[VolumeSpec] = (
+        next((v for v in blueprint.volumes if v.index == volume.index - 1), None)
+        if volume.index > 1
+        else None
+    )
+    prev_volume_scenes = (
+        [
+            s
+            for s in sorted(project.scenes, key=lambda sc: sc.chapter)
+            if prev_volume_spec.chapter_start <= s.chapter <= prev_volume_spec.chapter_end
+        ]
+        if prev_volume_spec is not None
+        else []
+    )
 
     last_errors: List[str] = []
+    last_outline_gate_report: Optional[OutlineGateReport] = None
+    passed_outline_gate_report: Optional[OutlineGateReport] = None
     validated_scenes: Optional[List[Mapping[str, Any]]] = None
     attempts_used = 0
     planner_model = ""
@@ -1633,6 +1678,7 @@ def expand_blueprint_chapters(
             )
         except ProjectValidationError as exc:
             last_errors = [str(exc)]
+            last_outline_gate_report = None
             continue
 
         raw_scenes = payload.get("scenes")
@@ -1646,13 +1692,62 @@ def expand_blueprint_chapters(
             existing_scenes=project.scenes,
             snapshot=effective_snapshot,
         )
-        if not errors:
-            assert isinstance(raw_scenes, list)
-            validated_scenes = sorted(raw_scenes, key=lambda sc: int(sc["chapter"]))
-            break
-        last_errors = errors
+        if errors:
+            last_errors = errors
+            last_outline_gate_report = None
+            continue
+
+        assert isinstance(raw_scenes, list)
+        ordered_candidate = sorted(raw_scenes, key=lambda sc: int(sc["chapter"]))
+        candidate_vol_scenes: List[Any] = sorted(
+            list(existing_in_volume)
+            + [_normalize_scene_for_outline(sc, volume_index=volume.index) for sc in ordered_candidate],
+            key=_scene_chapter,
+        )
+
+        # Always-on volume outline anti-repetition gate (no disable switch):
+        # Enforce upon volume-outline completion (all chapters in volume.chapter_start..volume.chapter_end
+        # present for volume approval) or whenever an optional strong outline_judge is provided.
+        candidate_vol_chapters = {_scene_chapter(s) for s in candidate_vol_scenes}
+        expected_vol_chapters = set(range(volume.chapter_start, volume.chapter_end + 1))
+        volume_outline_complete = expected_vol_chapters.issubset(candidate_vol_chapters)
+        if volume_outline_complete or outline_judge is not None:
+            og_report = evaluate_volume_outline(
+                volume_index=volume.index,
+                scenes=candidate_vol_scenes,
+                prev_scenes=prev_volume_scenes,
+                volume_spec=volume,
+                prev_volume_spec=prev_volume_spec,
+                characters=project.characters,
+                foreshadows=project.foreshadows,
+                blueprint=blueprint,
+                judge=outline_judge,
+            )
+            last_outline_gate_report = og_report
+            if not og_report.passed:
+                og_errors = [
+                    f"[OUTLINE_GATE/{f.severity}/{f.rule_id}] 章号 {f.chapters}: {f.evidence} | 修复要求: {f.repair_hint}"
+                    for f in og_report.blocking_findings
+                ]
+                last_errors = og_errors
+                continue
+            passed_outline_gate_report = og_report
+        else:
+            last_outline_gate_report = None
+            passed_outline_gate_report = None
+
+        validated_scenes = ordered_candidate
+        break
 
     if validated_scenes is None:
+        if last_outline_gate_report is not None and not last_outline_gate_report.passed:
+            raise OutlineRepetitionGateError(
+                f"Blueprint chapter expansion blocked by volume outline anti-repetition gate for "
+                f"Volume {volume.index} (chapters {start_chapter}..{end_chapter}) after {max_retries} attempts: "
+                f"{last_outline_gate_report.summary}",
+                volume_index=volume.index,
+                report=last_outline_gate_report,
+            )
         raise PlanningValidationError(
             f"Blueprint chapter expansion failed for Volume {volume.index} "
             f"(chapters {start_chapter}..{end_chapter}) after {max_retries} attempts:\n"
@@ -1682,6 +1777,15 @@ def expand_blueprint_chapters(
         original_bytes=original_bytes,
     )
 
+    if passed_outline_gate_report is not None:
+        target_audit_dir: Optional[Path] = None
+        if audit_dir is not None:
+            target_audit_dir = Path(audit_dir).resolve()
+        elif (root / "output" / "audit").is_dir():
+            target_audit_dir = (root / "output" / "audit").resolve()
+        if target_audit_dir is not None:
+            save_outline_gate_result(target_audit_dir, passed_outline_gate_report)
+
     added_chapters = [int(sc["chapter"]) for sc in normalized_new]
     return BlueprintExpansionResult(
         volume_index=volume.index,
@@ -1691,6 +1795,7 @@ def expand_blueprint_chapters(
         outline_path=outline_path,
         attempts_used=attempts_used,
         planner_model=planner_model,
+        outline_gate_verdict=passed_outline_gate_report.verdict if passed_outline_gate_report is not None else "",
     )
 
 
