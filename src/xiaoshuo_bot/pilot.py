@@ -24,6 +24,7 @@ import yaml
 
 from .blueprint import BookBlueprint, load_blueprint
 from .engine import NovelGenerationEngine, _resolve_snapshot_path
+from .production import build_production_engine
 from .judge import PairwiseJudge, PairwiseResult
 from .llm.base import LLMProvider
 from .loader import load_project
@@ -535,7 +536,7 @@ def _default_engine_factory(
     provider: LLMProvider,
     output_dir: Path,
 ) -> NovelGenerationEngine:
-    return NovelGenerationEngine(project, provider, output_dir)
+    return build_production_engine(project, provider, output_dir)
 
 
 def _format_winner_cn(winner: str) -> str:

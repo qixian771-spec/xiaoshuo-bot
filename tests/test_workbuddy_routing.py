@@ -13,6 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest import mock
 
+import sys  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import with_offline_facts  # noqa: E402
 from xiaoshuo_bot.cli import _build_serve_router, build_parser
 from xiaoshuo_bot.contracts import (
     BookRunStatus,
@@ -530,6 +533,7 @@ class TestWorkBuddyRotationRouter(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    @with_offline_facts
     def test_scheduler_records_switch_in_db_and_emits_p1_2_sse_alert_and_halts_when_exhausted(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         sample_project = repo_root / "projects" / "baiwu_dukou"
@@ -1050,6 +1054,7 @@ class TestWorkBuddyRateLimitAndCooldownRecovery(unittest.TestCase):
                 server.server_close()
                 db.close()
 
+    @with_offline_facts
     def test_bug2_engine_chapter_start_restores_hy4_flash_once_with_meta_and_db_sync(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         sample_project = repo_root / "projects" / "baiwu_dukou"

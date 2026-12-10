@@ -40,6 +40,7 @@ from ..contracts import (
 )
 from ..cover import CoverGenerationResult, generate_cover_for_project
 from ..engine import NovelGenerationEngine, ProductionGateFailure, ProgressCallback
+from ..production import build_production_engine
 from ..evolution import MotifWeightStore, OutlineAdjustmentDirective
 from ..exporter import export_project_bundle
 from ..genres import get_genre
@@ -1197,10 +1198,11 @@ class MatrixScheduler:
                 raise SchedulerConfigurationError(
                     "LLM provider/RoleModelRouter is not configured for chapter production."
                 )
-            engine = NovelGenerationEngine(
-                project=project,
-                provider=self.provider,
-                output_dir=output_dir,
+            engine = build_production_engine(
+                project,
+                self.provider,
+                output_dir,
+                project_dir=project_dir,
                 on_progress=_forward_progress,
             )
 

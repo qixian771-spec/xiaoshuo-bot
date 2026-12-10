@@ -22,6 +22,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import with_offline_facts  # noqa: E402
 from xiaoshuo_bot.contracts import (
     ALL_API_ROUTES,
     API_BOOKS,
@@ -854,6 +856,7 @@ class TestServerStockpileAndScheduler(unittest.TestCase):
             finally:
                 db.close()
 
+    @with_offline_facts
     def test_safety_cushion_priority_under_6_and_per_book_fault_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

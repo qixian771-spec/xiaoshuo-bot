@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from xiaoshuo_bot.cli import main as cli_main
 from xiaoshuo_bot.compiler import PromptCompiler
+from xiaoshuo_bot.story_facts import FactLedgerError
 from xiaoshuo_bot.engine import NovelGenerationEngine
 from xiaoshuo_bot.llm.base import LLMProvider, LLMRequest, LLMResponse
 from xiaoshuo_bot.loader import load_project
@@ -96,19 +97,22 @@ class TestPipelineAndFaultSmoke(unittest.TestCase):
                 self.assertTrue((copied_proj / "output" / "chapters" / f"chapter_{ch:02d}.txt").is_file())
                 self.assertFalse((copied_proj / "output" / "chapters" / f"chapter_{ch:04d}.txt").exists())
 
-            # Also verify CLI `resume` subcommand works cleanly on the copied project
-            rc = cli_main(
-                [
-                    "resume",
-                    "--project",
-                    str(copied_proj),
-                    "--provider",
-                    "bridge",
-                    "--output-dir",
-                    str(copied_proj / "output"),
-                ]
-            )
-            self.assertEqual(rc, 0)
+            # The CLI `resume` subcommand builds the production engine, whose story-fact gate
+            # is always on: a book written before fact ledgers existed must be backfilled first,
+            # and resume says so instead of silently re-reading (or skipping) the prose.
+            with self.assertRaises(FactLedgerError) as ctx:
+                cli_main(
+                    [
+                        "resume",
+                        "--project",
+                        str(copied_proj),
+                        "--provider",
+                        "bridge",
+                        "--output-dir",
+                        str(copied_proj / "output"),
+                    ]
+                )
+            self.assertIn("facts-backfill", str(ctx.exception))
 
 
 if __name__ == "__main__":

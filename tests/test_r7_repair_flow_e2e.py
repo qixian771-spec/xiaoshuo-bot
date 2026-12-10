@@ -21,6 +21,9 @@ import unittest
 
 import yaml
 
+import sys  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import seed_offline_fact_snapshots, with_offline_facts  # noqa: E402
 from xiaoshuo_bot import cli
 from xiaoshuo_bot.blueprint import BookBlueprint, load_blueprint
 from xiaoshuo_bot.engine import (
@@ -415,6 +418,7 @@ def _create_r7_workspace(
         )
         ws.advance_after_chapter(sc, body)
         ws.save_snapshot(snapshots_dir / f"chapter_{sc.chapter:04d}_after.json")
+    seed_offline_fact_snapshots(project, snapshots_dir, {sc.chapter: texts[sc.chapter] for sc in project.scenes})
 
     return proj_dir, out_dir, project, bp, texts
 
@@ -769,6 +773,7 @@ class TestR7RepairFlowAndFullStackE2E(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    @with_offline_facts
     def test_full_stack_offline_e2e_lock_repair_conflict_block_cascade_arc_unlock_volume_unlock(self) -> None:
         """Full loopback CPA gateway E2E:
         arc FAIL brake + lock -> resume blocked 0 tokens -> repair ch2 default blocks on (2,3) conflict (exit 3)

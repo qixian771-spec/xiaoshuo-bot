@@ -69,6 +69,7 @@ from .outline_gate import (
 )
 from .pilot import load_case_summaries, parse_chapters_arg, run_pilot
 from .planner import AutoNovelPlanner
+from .production import build_production_engine
 from .repair import (
     DEFAULT_MAX_CASCADE_DEPTH,
     HARD_MAX_CASCADE_DEPTH,
@@ -361,7 +362,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     resume_flag = bool(getattr(args, "resume", False)) or args.command == "resume"
     unlock_flag = bool(getattr(args, "unlock", False))
-    engine = NovelGenerationEngine(project=project, provider=provider, output_dir=out_dir)
+    engine = build_production_engine(
+        project, provider, out_dir, project_dir=Path(args.project).resolve()
+    )
     manifest = engine.run(
         target_chapters=target_chapters,
         resume=resume_flag,

@@ -27,8 +27,10 @@ from xiaoshuo_bot.story_facts import (  # noqa: E402
     FactExtractor,
     FactLedgerError,
     StoryFactLedger,
+    check_facts_against_ledger,
     check_facts_against_plan,
     fact_snapshot_path,
+    invalidate_fact_snapshots_after,
     load_fact_snapshot,
     parse_chapter_facts_payload,
 )
@@ -285,6 +287,128 @@ class TestEngineFactGate(unittest.TestCase):
             )
             with self.assertRaises(FactLedgerError):
                 engine3.run(target_chapters=[3])
+
+
+def _ledger_after_ch1() -> StoryFactLedger:
+    return StoryFactLedger().apply(
+        parse_chapter_facts_payload(
+            facts_payload(
+                characters=[
+                    {"name": "陈屿", "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "潘怀安", "status": "detained", "location": "警车", "acted": True, "status_change": "被铐走"},
+                ],
+                revealed_secrets=[{"key": "潘的身份", "content": "潘怀安是通缉犯", "first_time": True}],
+            ),
+            chapter=1,
+            context="t",
+        )
+    )
+
+
+def _ch2(**overrides: Any):
+    base = dict(
+        start_clock={"day": 1, "time": "20:00"},
+        end_clock={"day": 1, "time": "21:00"},
+        addressed_hooks=["敲门人"],
+        open_hooks=[],
+    )
+    base.update(overrides)
+    return parse_chapter_facts_payload(facts_payload(**base), chapter=2, context="t")
+
+
+class TestLedgerChecks(unittest.TestCase):
+    def test_clean_chapter_passes(self) -> None:
+        self.assertEqual(check_facts_against_ledger(_ch2(), _ledger_after_ch1()), [])
+
+    def test_time_reversal(self) -> None:
+        ids = [v.rule_id for v in check_facts_against_ledger(
+            _ch2(start_clock={"day": 1, "time": "08:00"}, end_clock={"day": 1, "time": "09:00"}),
+            _ledger_after_ch1(),
+        )]
+        self.assertEqual(ids, ["FACT_TIME_REVERSED"])
+        flashback = _ch2(start_clock={"day": 1, "time": "08:00"}, end_clock={"day": 1, "time": "09:00"}, is_flashback=True)
+        self.assertEqual(check_facts_against_ledger(flashback, _ledger_after_ch1()), [])
+
+    def test_detained_character_walking_free(self) -> None:
+        free_pan = [{"name": "潘怀安", "status": "free", "location": "夜市", "acted": True, "status_change": ""}]
+        ids = [v.rule_id for v in check_facts_against_ledger(_ch2(characters=free_pan), _ledger_after_ch1())]
+        self.assertEqual(ids, ["FACT_CHAR_STATE"])
+        released = [{"name": "潘怀安", "status": "free", "location": "夜市", "acted": True, "status_change": "取保候审被放出来"}]
+        self.assertEqual(check_facts_against_ledger(_ch2(characters=released), _ledger_after_ch1()), [])
+
+    def test_item_teleport_secret_repeat_hook_drop_conflict(self) -> None:
+        f = _ch2(
+            items=[{"name": "玄铁令牌", "holder": "路人", "transferred": False, "transfer_detail": ""}],
+            revealed_secrets=[{"key": "潘的身份", "content": "原来他就是潘怀安", "first_time": True}],
+            addressed_hooks=[],
+            conflicts=[
+                {"severity": "P0", "established": "押金已付", "chapter_text": "又付了一次押金", "explanation": "付了两次"},
+                {"severity": "P2", "established": "x", "chapter_text": "y", "explanation": "小瑕疵"},
+            ],
+        )
+        ids = sorted(v.rule_id for v in check_facts_against_ledger(f, _ledger_after_ch1()))
+        self.assertEqual(
+            ids, ["FACT_CONFLICT", "FACT_HOOK_DROPPED", "FACT_ITEM_HOLDER", "FACT_SECRET_REPEAT"]
+        )
+        mention_only = _ch2(revealed_secrets=[{"key": "潘的身份", "content": "大家都知道他是潘怀安", "first_time": False}])
+        self.assertEqual(check_facts_against_ledger(mention_only, _ledger_after_ch1()), [])
+
+    def test_engine_rejects_ledger_conflict_then_accepts(self) -> None:
+        proj = _project(scenes=[_scene(1), _scene(2)], max_rewrite_retries=1)
+        writer = _ScriptedProvider([_text(GOOD_TEXT)])
+        fact_provider = _ScriptedProvider(
+            [
+                _facts_json(),
+                _facts_json(start_clock={"day": 1, "time": "08:00"}, end_clock={"day": 1, "time": "09:00"}, addressed_hooks=["敲门人"], open_hooks=[]),
+                _facts_json(start_clock={"day": 1, "time": "20:00"}, end_clock={"day": 1, "time": "21:00"}, addressed_hooks=["敲门人"], open_hooks=[]),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = NovelGenerationEngine(
+                proj, writer, tmp, checker=_PassChecker(), fact_extractor=FactExtractor(fact_provider)
+            )
+            engine.run(target_chapters=[1, 2])
+            self.assertEqual(len(writer.requests), 3)
+            self.assertIn("FACT_TIME_REVERSED", writer.requests[2].user_prompt)
+            self.assertEqual(engine.fact_ledger.clock.time, "21:00")
+
+    def test_invalidate_after_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "snapshots"
+            snaps.mkdir()
+            for ch in (1, 2, 3):
+                (snaps / f"story_facts_{ch:04d}.json").write_text("{}", encoding="utf-8")
+            moved = invalidate_fact_snapshots_after(snaps, 1, Path(tmp) / "_archive" / "x")
+            self.assertEqual(sorted(p.name for p in moved), ["story_facts_0002.json", "story_facts_0003.json"])
+            self.assertEqual(sorted(p.name for p in snaps.iterdir()), ["story_facts_0001.json"])
+
+
+class TestProductionBuilder(unittest.TestCase):
+    def test_builder_always_wires_fact_gate(self) -> None:
+        from xiaoshuo_bot.production import ProductionEngineConfigError, build_production_engine
+
+        proj = _project()
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = build_production_engine(proj, _ScriptedProvider([_text(GOOD_TEXT)]), tmp)
+            self.assertIsNotNone(engine.fact_extractor)
+            with self.assertRaises(ProductionEngineConfigError):
+                build_production_engine(proj, _ScriptedProvider([_text(GOOD_TEXT)]), tmp, fact_extractor=None)
+
+    def test_router_without_planner_role_is_rejected(self) -> None:
+        from unittest import mock
+
+        from xiaoshuo_bot.llm.router import RoleModelRouter
+        from xiaoshuo_bot.production import ProductionEngineConfigError, build_fact_extractor
+
+        router = mock.create_autospec(RoleModelRouter, instance=True)
+        router.has_role.return_value = False
+        with self.assertRaises(ProductionEngineConfigError):
+            build_fact_extractor(router)
+        router.has_role.return_value = True
+        router.get_active_model.return_value = "mimo-strong"
+        extractor = build_fact_extractor(router)
+        router.as_provider.assert_called_once_with("planner")
+        self.assertEqual(extractor.model_label, "mimo-strong")
 
 
 if __name__ == "__main__":

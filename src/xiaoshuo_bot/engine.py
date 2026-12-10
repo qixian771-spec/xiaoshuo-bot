@@ -65,6 +65,7 @@ from .story_facts import (
     ChapterFacts,
     FactExtractor,
     StoryFactLedger,
+    check_facts_against_ledger,
     check_facts_against_plan,
     fact_snapshot_path,
     load_fact_snapshot,
@@ -1262,12 +1263,9 @@ class NovelGenerationEngine:
 
         chapter_facts: Optional[ChapterFacts] = None
         if self.fact_extractor is not None:
-            if fact_snapshot_path(snapshots_dir, scene.chapter).is_file():
-                self.fact_ledger, chapter_facts = load_fact_snapshot(snapshots_dir, scene.chapter)
-            else:
-                chapter_facts = self._extract_chapter_facts(scene, existing_text, attempt=1)
-                self.fact_ledger = self.fact_ledger.apply(chapter_facts)
-                save_fact_snapshot(snapshots_dir, self.fact_ledger, chapter_facts)
+            # Resume never re-reads prose on its own: a chapter without its story-fact
+            # snapshot needs an explicit `facts-backfill` run (load raises with that hint).
+            self.fact_ledger, chapter_facts = load_fact_snapshot(snapshots_dir, scene.chapter)
 
         state_diff = self.state.advance_after_chapter(scene, existing_text)
         # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
@@ -1309,10 +1307,9 @@ class NovelGenerationEngine:
     ) -> List[Violation]:
         """Run deterministic ledger-vs-prose precheck, deterministic continuity precheck, and optional strong-judge continuity gate."""
         violations: List[Violation] = []
-        eff_track = str(getattr(self.project.meta, "contract_track", "legacy") or "legacy")
 
-        # 1. Deterministic single-chapter ledger-vs-prose precheck (0 tokens)
-        if scene.ledger_mutations and eff_track != "legacy":
+        # 1. Deterministic single-chapter ledger-vs-prose precheck (0 tokens; every contract track)
+        if scene.ledger_mutations:
             ledger_res = run_deterministic_ledger_check(
                 scene,
                 candidate_text,
@@ -1355,7 +1352,7 @@ class NovelGenerationEngine:
                     )
 
         det_cont_critical = False
-        if adj_slice is not None and eff_track != "legacy":
+        if adj_slice is not None:
             det_cont = run_deterministic_continuity_check(adj_slice)
             for ci in det_cont.issues:
                 if str(ci.severity).upper() == "CRITICAL":
@@ -2610,7 +2607,7 @@ class NovelGenerationEngine:
                     )
                     fact_violations = check_facts_against_plan(
                         chapter_facts, scene, self.project
-                    )
+                    ) + check_facts_against_ledger(chapter_facts, self.fact_ledger)
                     _write_json_atomic(
                         audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_facts.json",
                         {

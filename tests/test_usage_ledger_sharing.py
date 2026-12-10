@@ -37,6 +37,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import seed_offline_fact_snapshots, with_offline_facts  # noqa: E402
 from xiaoshuo_bot import cli
 from xiaoshuo_bot.blueprint import load_blueprint
 from xiaoshuo_bot.llm import (
@@ -382,6 +384,7 @@ def _create_minimal_repair_workspace(root: Path) -> Tuple[Path, Path, Dict[int, 
         )
         ws.advance_after_chapter(sc, body)
         ws.save_snapshot(snapshots_dir / f"chapter_{sc.chapter:04d}_after.json")
+    seed_offline_fact_snapshots(project, snapshots_dir, {sc.chapter: texts[sc.chapter] for sc in project.scenes})
 
     return proj_dir, out_dir, texts
 
@@ -404,6 +407,7 @@ def _wb_flags(base_url: str, api_key: str = "sk-ledger-test") -> List[str]:
 
 
 class TestUsageLedgerSharingAndAtomicity(unittest.TestCase):
+    @with_offline_facts
     def test_cmd_repair_shares_single_ledger_between_writer_and_critic_without_overwrite(self) -> None:
         """Reproduces the exact bug: writer and critic in `_cmd_repair` must both persist in
         `audit/repair_usage_ledger.json` without critic overwriting writer's usage."""
@@ -596,6 +600,7 @@ class TestUsageLedgerSharingAndAtomicity(unittest.TestCase):
             self.assertEqual(model, CATALOG_MODELS[WORKBUDDY_SLOT_MIMO_V2_6_PRO])
             self.assertIs(provider._router.ledger, shared_ledger)  # type: ignore[attr-defined]
 
+    @with_offline_facts
     def test_arc_check_volume_check_and_repair_accumulate_on_shared_ledger_path(self) -> None:
         """Running repair, arc-check, and volume-check against a shared --ledger-path must
         accumulate every role's calls cleanly without clobbering prior records."""

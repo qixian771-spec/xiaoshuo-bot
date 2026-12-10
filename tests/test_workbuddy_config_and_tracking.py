@@ -13,6 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import unittest
 import urllib.request
 
+import sys  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fact_stub import with_offline_facts  # noqa: E402
 from xiaoshuo_bot.cli import _build_serve_router
 from xiaoshuo_bot.contracts import BookRunStatus, StockpileStatus
 from xiaoshuo_bot.llm import (
@@ -400,6 +403,7 @@ class TestPerChapterModelConsistencyAndMigration(unittest.TestCase):
             finally:
                 db.close()
 
+    @with_offline_facts
     def test_chapter_model_consistent_across_meta_sqlite_and_api_and_ui_contract(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         app_js = (repo_root / "src/xiaoshuo_bot/server/static/app.js").read_text(encoding="utf-8")

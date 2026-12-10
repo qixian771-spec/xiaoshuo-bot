@@ -55,6 +55,8 @@ from .engine import (
     _write_text_atomic,
     rebuild_manuscript_artifacts,
 )
+from .production import build_production_engine
+from .story_facts import invalidate_fact_snapshots_after
 from .judge import PairwiseJudge
 from .ledger_audit import run_deterministic_ledger_check
 from .llm.base import LLMProvider
@@ -1376,10 +1378,10 @@ def repair_chapters(
                     sheltered_lock_bytes = pending_lock_path.read_bytes()
                     pending_lock_path.unlink()
                 try:
-                    engine = NovelGenerationEngine(
-                        project=project,
-                        provider=writer_provider,
-                        output_dir=out_path,
+                    engine = build_production_engine(
+                        project,
+                        writer_provider,
+                        out_path,
                         checker=checker,
                         blueprint=blueprint,
                         core_selling_point_keywords=core_selling_point_keywords,
@@ -1399,6 +1401,20 @@ def repair_chapters(
                             sheltered_lock_bytes,
                             require_nonempty=True,
                         )
+
+                # Later story-fact ledgers were derived from the old prose: retire them so the
+                # next production run demands a facts backfill instead of trusting stale facts.
+                stale = invalidate_fact_snapshots_after(
+                    snapshots_dir,
+                    ch,
+                    out_path / "_archive" / f"stale_story_facts_after_ch{ch:04d}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+                )
+                if stale:
+                    print(
+                        f"[Repair] Chapter {ch:04d} rewritten: retired {len(stale)} later story-fact "
+                        "snapshot(s); run `xiaoshuo-bot facts-backfill` before producing new chapters.",
+                        flush=True,
+                    )
 
                 ch_path = resolve_chapter_path(chapters_dir, ch)
                 if ch_path is None or not ch_path.is_file():

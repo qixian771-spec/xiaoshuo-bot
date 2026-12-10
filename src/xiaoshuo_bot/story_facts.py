@@ -364,6 +364,25 @@ def save_fact_snapshot(
     return path
 
 
+def invalidate_fact_snapshots_after(snapshots_dir: Path, chapter: int, archive_dir: Path) -> List[Path]:
+    """Move story-fact snapshots of chapters after ``chapter`` into ``archive_dir``.
+
+    Used after a chapter is rewritten: later ledgers were derived from the old prose and are
+    no longer true. The next production run then stops with a clear backfill error instead
+    of continuing from stale facts.
+    """
+    moved: List[Path] = []
+    for p in sorted(Path(snapshots_dir).glob("story_facts_*.json")):
+        m = re.match(r"^story_facts_(\d{4,})\.json$", p.name)
+        if m is None or int(m.group(1)) <= chapter:
+            continue
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        dest = archive_dir / p.name
+        p.replace(dest)
+        moved.append(dest)
+    return moved
+
+
 def load_fact_snapshot(snapshots_dir: Path, chapter: int) -> Tuple[StoryFactLedger, Optional[ChapterFacts]]:
     path = fact_snapshot_path(snapshots_dir, chapter)
     if not path.is_file():
@@ -569,7 +588,8 @@ _EXTRACTOR_SYSTEM_PROMPT = """你是网文连载的“事实记录员”。你�
 2. 人物名用正文里的名字；已知人物名单里有的，必须用名单里的写法。
 3. status 只能是 free（自由行动）/ detained（被捕、被铐、被关、被控制）/ injured（受伤但能行动）/ dead / missing（失踪下落不明）。
 4. 时钟：day 是故事内第几天（接着已确立事实里的时钟往下数，正文写“第二天”就加 1）；time 是 24 小时制 HH:MM，正文没给出具体时刻就填空串，不要编。
-5. revealed_secrets：本章揭开的身份、真相、线索。key 用 2～8 个字的固定短语；如果和已揭晓秘密是同一件事，必须沿用原 key，并把 first_time 设为 false。
+5. revealed_secrets：本章揭开或提到的身份、真相、线索。key 用 2～8 个字的固定短语；和已揭晓秘密是同一件事的，必须沿用原 key。
+   first_time 表示本章是否把它写成新发现（人物刚得知、震惊、当众揭晓）；只是提到已知的事就填 false。
 6. open_hooks：章末悬而未决、读者等着下一章回应的事，urgent=true 表示下一章必须接（危机当场、人已叩门、刀已架上）。addressed_hooks 列出本章回应了的已有钩子 key。
 7. conflicts：本章正文与“已确立事实”的矛盾，例如已在押的人自由走动且没写怎么出来的、已揭过的身份又被当成新发现、东西已被收走却又出现在原主手里、时间倒流、钱付了两次。
    severity：P0 = 硬矛盾，读者一眼看出；P1 = 明显不合理；P2 = 小瑕疵。没有就给空数组。
@@ -752,4 +772,100 @@ def check_facts_against_plan(
                     f"正文里要写清 {asset.name} 怎么到了 {expected_holder} 手里。",
                 )
             )
+    return violations
+
+
+_RELEASE_WORDS = ("释放", "放出", "逃", "越狱", "保释", "取保", "放了", "获救", "救出", "归来", "回来", "找到", "现身", "复活", "假死", "出狱", "解救")
+
+
+def check_facts_against_ledger(
+    facts: ChapterFacts,
+    ledger: StoryFactLedger,
+) -> List[Violation]:
+    """Prose vs established facts: the chapter may not silently contradict earlier chapters."""
+    violations: List[Violation] = []
+
+    if not facts.is_flashback and ledger.clock is not None and clock_is_before(facts.start_clock, ledger.clock):
+        violations.append(
+            _violation(
+                "FACT_TIME_REVERSED",
+                facts.start_clock.label(),
+                f"上章结束于{ledger.clock.label()}，本章却从{facts.start_clock.label()}开始。",
+                f"本章时间必须接在{ledger.clock.label()}之后；如果是回忆，要写明是回忆。",
+            )
+        )
+
+    if not facts.is_flashback:
+        for cf in facts.characters:
+            prev = ledger.characters.get(cf.name)
+            if prev is None or prev.status not in ("detained", "dead", "missing"):
+                continue
+            if not cf.acted or cf.status == prev.status:
+                continue
+            explained = bool(cf.status_change) and any(w in cf.status_change for w in _RELEASE_WORDS)
+            if not explained:
+                violations.append(
+                    _violation(
+                        "FACT_CHAR_STATE",
+                        cf.name,
+                        f"{cf.name} 自第 {prev.since_chapter} 章起{_STATUS_LABELS[prev.status]}，"
+                        f"本章却以{_STATUS_LABELS.get(cf.status, cf.status)}身份行动，正文没交代怎么出来的。",
+                        f"要么写清 {cf.name} 被释放/逃脱/归来的经过，要么不要让 {cf.name} 在本章自由行动。",
+                    )
+                )
+
+    for it in facts.items:
+        prev_item = ledger.items.get(it.name)
+        if prev_item is None or prev_item.get("holder") == it.holder or it.transferred:
+            continue
+        violations.append(
+            _violation(
+                "FACT_ITEM_HOLDER",
+                it.name,
+                f"{it.name} 自第 {prev_item.get('since_chapter')} 章起在{prev_item.get('holder')}手里，"
+                f"本章没写交接却到了{it.holder}手里。",
+                f"写清 {it.name} 怎么从{prev_item.get('holder')}到了{it.holder}手里，或者保持原持有人。",
+            )
+        )
+
+    for sec in facts.revealed_secrets:
+        prev_sec = ledger.revealed_secrets.get(sec.key)
+        if prev_sec is None or not sec.first_time:
+            continue
+        violations.append(
+            _violation(
+                "FACT_SECRET_REPEAT",
+                sec.key,
+                f"[{sec.key}] 第 {prev_sec.get('chapter')} 章已经揭晓（{prev_sec.get('content', '')}），本章又当成新发现揭一次。",
+                f"[{sec.key}] 读者和人物都已知道，本章只能当已知信息用，不能再写成揭晓或震惊。",
+            )
+        )
+
+    if not facts.is_flashback:
+        addressed = set(facts.addressed_hooks)
+        for key, hook in ledger.open_hooks.items():
+            if not hook.get("urgent") or int(hook.get("chapter", 0)) != ledger.last_chapter:
+                continue
+            if key in addressed:
+                continue
+            violations.append(
+                _violation(
+                    "FACT_HOOK_DROPPED",
+                    key,
+                    f"上章结尾留下紧迫钩子 [{key}]：{hook.get('content', '')}，本章没有接。",
+                    f"本章开头必须先回应 [{key}]（{hook.get('content', '')}），不能跳过。",
+                )
+            )
+
+    for conflict in facts.conflicts:
+        if conflict.severity not in ("P0", "P1"):
+            continue
+        violations.append(
+            _violation(
+                "FACT_CONFLICT",
+                conflict.chapter_text,
+                f"已确立：{conflict.established}；本章：{conflict.chapter_text}。{conflict.explanation}",
+                f"改掉与已确立事实矛盾的写法：{conflict.explanation}",
+            )
+        )
     return violations
