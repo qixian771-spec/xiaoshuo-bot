@@ -1,0 +1,755 @@
+"""Chapter fact extraction and the cumulative story-fact ledger.
+
+Every locked chapter is read back by an LLM fact extractor, which records what the prose
+actually established: the story clock, where people are and whether they are free, who holds
+which item, money changing hands, secrets revealed and hooks left open. The facts are
+checked against the chapter outline and accumulated into a ``StoryFactLedger`` that later
+chapters, the planner and the gates read from.
+
+There is no fallback anywhere in this module: an extractor response that breaks the JSON
+contract gets one corrective retry, after which ``FactExtractionError`` is raised.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .llm.base import LLMProvider, LLMRequest, LLMResponse
+from .models import NovelProject, SceneOutline, Violation
+
+
+FACT_CHAR_STATUSES: Tuple[str, ...] = ("free", "detained", "injured", "dead", "missing")
+FACT_CONFLICT_SEVERITIES: Tuple[str, ...] = ("P0", "P1", "P2")
+FACT_LEDGER_SCHEMA_VERSION = 1
+MAX_CONTRACT_RETRIES = 1
+_CLOCK_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+_PLAN_STATUS_TO_FACT: Dict[str, Tuple[str, ...]] = {
+    "deceased": ("dead",),
+    "missing": ("missing",),
+}
+
+
+class FactExtractionError(RuntimeError):
+    """Raised when the fact extractor cannot produce a contract-valid ChapterFacts."""
+
+
+class FactLedgerError(RuntimeError):
+    """Raised when the story-fact ledger is missing, malformed or out of sequence."""
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StoryClock:
+    day: int
+    time: str = ""  # "HH:MM", or "" when the prose does not pin a time
+
+    def sort_key(self) -> Tuple[int, int]:
+        if not self.time:
+            return (self.day, -1)
+        hh, mm = self.time.split(":")
+        return (self.day, int(hh) * 60 + int(mm))
+
+    def label(self) -> str:
+        return f"第{self.day}天" + (f" {self.time}" if self.time else "")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"day": self.day, "time": self.time}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "StoryClock":
+        return cls(day=int(data["day"]), time=str(data.get("time", "")))
+
+
+def clock_is_before(a: StoryClock, b: StoryClock) -> bool:
+    """True when ``a`` is definitely earlier than ``b`` (times compared only when both are set)."""
+    if a.day != b.day:
+        return a.day < b.day
+    if a.time and b.time:
+        return a.sort_key() < b.sort_key()
+    return False
+
+
+@dataclass
+class CharacterFact:
+    name: str
+    status: str
+    location: str
+    acted: bool
+    status_change: str = ""  # what in this chapter changed the status (arrest, release, death...)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ItemFact:
+    name: str
+    holder: str
+    transferred: bool
+    transfer_detail: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MoneyEvent:
+    payer: str
+    payee: str
+    amount: str
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RevealedSecret:
+    key: str
+    content: str
+    first_time: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OpenHook:
+    key: str
+    content: str
+    urgent: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FactConflict:
+    severity: str
+    established: str
+    chapter_text: str
+    explanation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ChapterFacts:
+    chapter: int
+    start_clock: StoryClock
+    end_clock: StoryClock
+    is_flashback: bool
+    end_location: str
+    characters: List[CharacterFact]
+    items: List[ItemFact]
+    money_events: List[MoneyEvent]
+    revealed_secrets: List[RevealedSecret]
+    addressed_hooks: List[str]
+    open_hooks: List[OpenHook]
+    conflicts: List[FactConflict]
+    summary: str
+    model: str = ""
+
+    def character(self, name: str) -> Optional[CharacterFact]:
+        for c in self.characters:
+            if c.name == name:
+                return c
+        return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "chapter": self.chapter,
+            "start_clock": self.start_clock.to_dict(),
+            "end_clock": self.end_clock.to_dict(),
+            "is_flashback": self.is_flashback,
+            "end_location": self.end_location,
+            "characters": [c.to_dict() for c in self.characters],
+            "items": [i.to_dict() for i in self.items],
+            "money_events": [m.to_dict() for m in self.money_events],
+            "revealed_secrets": [s.to_dict() for s in self.revealed_secrets],
+            "addressed_hooks": list(self.addressed_hooks),
+            "open_hooks": [h.to_dict() for h in self.open_hooks],
+            "conflicts": [c.to_dict() for c in self.conflicts],
+            "summary": self.summary,
+            "model": self.model,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ChapterFacts":
+        facts = parse_chapter_facts_payload(data, chapter=int(data["chapter"]), context="ChapterFacts.from_dict")
+        facts.model = str(data.get("model", ""))
+        return facts
+
+
+@dataclass
+class LedgerCharacter:
+    status: str
+    location: str
+    since_chapter: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StoryFactLedger:
+    """Cumulative facts established by the prose of chapters 1..last_chapter."""
+
+    last_chapter: int = 0
+    clock: Optional[StoryClock] = None
+    location: str = ""
+    characters: Dict[str, LedgerCharacter] = field(default_factory=dict)
+    items: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    revealed_secrets: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    open_hooks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    summaries: Dict[int, str] = field(default_factory=dict)
+
+    def apply(self, facts: ChapterFacts) -> "StoryFactLedger":
+        if facts.chapter != self.last_chapter + 1:
+            raise FactLedgerError(
+                f"Fact ledger is at chapter {self.last_chapter}; cannot apply facts of chapter "
+                f"{facts.chapter} (must be {self.last_chapter + 1})."
+            )
+        nxt = StoryFactLedger.from_dict(self.to_dict())
+        nxt.last_chapter = facts.chapter
+        if not facts.is_flashback:
+            nxt.clock = facts.end_clock
+            if facts.end_location:
+                nxt.location = facts.end_location
+        for c in facts.characters:
+            prev = nxt.characters.get(c.name)
+            since = facts.chapter if prev is None or prev.status != c.status else prev.since_chapter
+            nxt.characters[c.name] = LedgerCharacter(
+                status=c.status, location=c.location, since_chapter=since
+            )
+        for it in facts.items:
+            prev_item = nxt.items.get(it.name)
+            if prev_item is None or prev_item.get("holder") != it.holder:
+                nxt.items[it.name] = {"holder": it.holder, "since_chapter": facts.chapter}
+        for s in facts.revealed_secrets:
+            if s.key not in nxt.revealed_secrets:
+                nxt.revealed_secrets[s.key] = {"content": s.content, "chapter": facts.chapter}
+        for key in facts.addressed_hooks:
+            nxt.open_hooks.pop(key, None)
+        for h in facts.open_hooks:
+            nxt.open_hooks[h.key] = {
+                "content": h.content,
+                "urgent": h.urgent,
+                "chapter": facts.chapter,
+            }
+        nxt.summaries[facts.chapter] = facts.summary
+        return nxt
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": FACT_LEDGER_SCHEMA_VERSION,
+            "last_chapter": self.last_chapter,
+            "clock": self.clock.to_dict() if self.clock is not None else None,
+            "location": self.location,
+            "characters": {k: v.to_dict() for k, v in self.characters.items()},
+            "items": {k: dict(v) for k, v in self.items.items()},
+            "revealed_secrets": {k: dict(v) for k, v in self.revealed_secrets.items()},
+            "open_hooks": {k: dict(v) for k, v in self.open_hooks.items()},
+            "summaries": {str(k): v for k, v in sorted(self.summaries.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "StoryFactLedger":
+        version = int(data.get("schema_version", 0))
+        if version != FACT_LEDGER_SCHEMA_VERSION:
+            raise FactLedgerError(
+                f"Unsupported story-fact ledger schema_version {version!r} "
+                f"(expected {FACT_LEDGER_SCHEMA_VERSION})."
+            )
+        clock_raw = data.get("clock")
+        return cls(
+            last_chapter=int(data["last_chapter"]),
+            clock=StoryClock.from_dict(clock_raw) if clock_raw else None,
+            location=str(data.get("location", "")),
+            characters={
+                str(k): LedgerCharacter(
+                    status=str(v["status"]),
+                    location=str(v.get("location", "")),
+                    since_chapter=int(v["since_chapter"]),
+                )
+                for k, v in dict(data.get("characters", {})).items()
+            },
+            items={str(k): dict(v) for k, v in dict(data.get("items", {})).items()},
+            revealed_secrets={
+                str(k): dict(v) for k, v in dict(data.get("revealed_secrets", {})).items()
+            },
+            open_hooks={str(k): dict(v) for k, v in dict(data.get("open_hooks", {})).items()},
+            summaries={int(k): str(v) for k, v in dict(data.get("summaries", {})).items()},
+        )
+
+    def format_for_prompt(self, *, max_summaries: int = 5) -> str:
+        """Human-readable established-facts block for prompts (writer, extractor, planner)."""
+        if self.last_chapter == 0:
+            return "（尚无已写章节，以下无已确立事实。）"
+        lines: List[str] = [f"已写到第 {self.last_chapter} 章。"]
+        if self.clock is not None:
+            lines.append(f"- 故事时钟：上章结束于{self.clock.label()}" + (f"，地点：{self.location}" if self.location else ""))
+        if self.characters:
+            lines.append("- 人物当前状态（以正文为准）：")
+            for name, c in sorted(self.characters.items(), key=lambda kv: -kv[1].since_chapter):
+                lines.append(
+                    f"  · {name}：{_STATUS_LABELS[c.status]}"
+                    + (f"，在{c.location}" if c.location else "")
+                    + f"（自第 {c.since_chapter} 章）"
+                )
+        if self.items:
+            lines.append("- 物件归属：")
+            for name, it in sorted(self.items.items()):
+                lines.append(f"  · {name}：在{it.get('holder', '')}手里（自第 {it.get('since_chapter')} 章）")
+        if self.revealed_secrets:
+            lines.append("- 已揭晓的秘密（读者和相关人物已知，严禁当成新发现再揭一次）：")
+            for key, s in sorted(self.revealed_secrets.items(), key=lambda kv: kv[1].get("chapter", 0)):
+                lines.append(f"  · [{key}] {s.get('content', '')}（第 {s.get('chapter')} 章已揭）")
+        if self.open_hooks:
+            lines.append("- 尚未回应的钩子：")
+            for key, h in sorted(self.open_hooks.items(), key=lambda kv: kv[1].get("chapter", 0)):
+                flag = "【紧迫】" if h.get("urgent") else ""
+                lines.append(f"  · {flag}[{key}] {h.get('content', '')}（第 {h.get('chapter')} 章留下）")
+        recent = sorted(self.summaries.items())[-max_summaries:]
+        if recent:
+            lines.append("- 最近章节事实摘要（来自正文）：")
+            for ch, summ in recent:
+                lines.append(f"  · 第 {ch} 章：{summ}")
+        return "\n".join(lines)
+
+
+_STATUS_LABELS: Dict[str, str] = {
+    "free": "自由",
+    "detained": "在押/被控制",
+    "injured": "受伤",
+    "dead": "已死亡",
+    "missing": "失踪",
+}
+
+
+# ---------------------------------------------------------------------------
+# Persistence
+# ---------------------------------------------------------------------------
+
+
+def fact_snapshot_path(snapshots_dir: Path, chapter: int) -> Path:
+    return Path(snapshots_dir) / f"story_facts_{chapter:04d}.json"
+
+
+def save_fact_snapshot(
+    snapshots_dir: Path,
+    ledger: StoryFactLedger,
+    chapter_facts: Optional[ChapterFacts],
+) -> Path:
+    path = fact_snapshot_path(snapshots_dir, ledger.last_chapter)
+    payload = {
+        "chapter": ledger.last_chapter,
+        "chapter_facts": chapter_facts.to_dict() if chapter_facts is not None else None,
+        "ledger": ledger.to_dict(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_fact_snapshot(snapshots_dir: Path, chapter: int) -> Tuple[StoryFactLedger, Optional[ChapterFacts]]:
+    path = fact_snapshot_path(snapshots_dir, chapter)
+    if not path.is_file():
+        raise FactLedgerError(
+            f"Missing story-fact snapshot for chapter {chapter}: '{path}'. "
+            "已写章节缺少事实账本，请先运行 `xiaoshuo-bot facts-backfill` 从正文补抽事实。"
+        )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise FactLedgerError(f"Story-fact snapshot '{path}' is not valid JSON: {exc}") from exc
+    ledger = StoryFactLedger.from_dict(raw["ledger"])
+    if ledger.last_chapter != chapter:
+        raise FactLedgerError(
+            f"Story-fact snapshot '{path}' records last_chapter={ledger.last_chapter}, expected {chapter}."
+        )
+    cf_raw = raw.get("chapter_facts")
+    chapter_facts = ChapterFacts.from_dict(cf_raw) if cf_raw else None
+    return ledger, chapter_facts
+
+
+# ---------------------------------------------------------------------------
+# JSON contract parsing
+# ---------------------------------------------------------------------------
+
+
+def _strip_code_fence(text: str) -> str:
+    t = text.strip()
+    if t.startswith("```"):
+        lines = t.splitlines()[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        t = "\n".join(lines).strip()
+    return t
+
+
+def _req(d: Mapping[str, Any], key: str, typ: type, ctx: str) -> Any:
+    if key not in d:
+        raise FactExtractionError(f"{ctx}: 缺少字段 {key!r}。")
+    val = d[key]
+    if typ is int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise FactExtractionError(f"{ctx}: 字段 {key!r} 必须是整数，实际 {val!r}。")
+    elif typ is bool:
+        if not isinstance(val, bool):
+            raise FactExtractionError(f"{ctx}: 字段 {key!r} 必须是 true/false，实际 {val!r}。")
+    elif not isinstance(val, typ):
+        raise FactExtractionError(
+            f"{ctx}: 字段 {key!r} 类型应为 {typ.__name__}，实际 {type(val).__name__}。"
+        )
+    return val
+
+
+def _req_str(d: Mapping[str, Any], key: str, ctx: str, *, allow_empty: bool = False) -> str:
+    val = _req(d, key, str, ctx).strip()
+    if not allow_empty and not val:
+        raise FactExtractionError(f"{ctx}: 字段 {key!r} 不能为空。")
+    return val
+
+
+def _parse_clock(raw: Any, ctx: str) -> StoryClock:
+    if not isinstance(raw, Mapping):
+        raise FactExtractionError(f"{ctx}: 时钟必须是对象 {{day, time}}。")
+    day = _req(raw, "day", int, ctx)
+    if day < 1:
+        raise FactExtractionError(f"{ctx}: day 必须 >= 1，实际 {day}。")
+    time_val = _req_str(raw, "time", ctx, allow_empty=True)
+    if time_val and not _CLOCK_TIME_RE.match(time_val):
+        raise FactExtractionError(f"{ctx}: time 必须是 HH:MM 或空串，实际 {time_val!r}。")
+    return StoryClock(day=day, time=time_val)
+
+
+def _req_list(d: Mapping[str, Any], key: str, ctx: str) -> List[Any]:
+    return list(_req(d, key, list, ctx))
+
+
+def parse_chapter_facts_payload(data: Any, *, chapter: int, context: str) -> ChapterFacts:
+    if not isinstance(data, Mapping):
+        raise FactExtractionError(f"{context}: 期望 JSON 对象。")
+    start = _parse_clock(data.get("start_clock"), f"{context}.start_clock")
+    end = _parse_clock(data.get("end_clock"), f"{context}.end_clock")
+    if clock_is_before(end, start):
+        raise FactExtractionError(f"{context}: end_clock 早于 start_clock。")
+    characters: List[CharacterFact] = []
+    seen_chars: set[str] = set()
+    for i, c in enumerate(_req_list(data, "characters", context)):
+        cctx = f"{context}.characters[{i}]"
+        if not isinstance(c, Mapping):
+            raise FactExtractionError(f"{cctx}: 必须是对象。")
+        name = _req_str(c, "name", cctx)
+        if name in seen_chars:
+            raise FactExtractionError(f"{cctx}: 人物 {name!r} 重复出现。")
+        seen_chars.add(name)
+        status = _req_str(c, "status", cctx)
+        if status not in FACT_CHAR_STATUSES:
+            raise FactExtractionError(f"{cctx}: status 必须是 {FACT_CHAR_STATUSES} 之一，实际 {status!r}。")
+        characters.append(
+            CharacterFact(
+                name=name,
+                status=status,
+                location=_req_str(c, "location", cctx, allow_empty=True),
+                acted=_req(c, "acted", bool, cctx),
+                status_change=_req_str(c, "status_change", cctx, allow_empty=True),
+            )
+        )
+    items: List[ItemFact] = []
+    for i, it in enumerate(_req_list(data, "items", context)):
+        ictx = f"{context}.items[{i}]"
+        if not isinstance(it, Mapping):
+            raise FactExtractionError(f"{ictx}: 必须是对象。")
+        items.append(
+            ItemFact(
+                name=_req_str(it, "name", ictx),
+                holder=_req_str(it, "holder", ictx),
+                transferred=_req(it, "transferred", bool, ictx),
+                transfer_detail=_req_str(it, "transfer_detail", ictx, allow_empty=True),
+            )
+        )
+    money: List[MoneyEvent] = []
+    for i, m in enumerate(_req_list(data, "money_events", context)):
+        mctx = f"{context}.money_events[{i}]"
+        if not isinstance(m, Mapping):
+            raise FactExtractionError(f"{mctx}: 必须是对象。")
+        money.append(
+            MoneyEvent(
+                payer=_req_str(m, "payer", mctx),
+                payee=_req_str(m, "payee", mctx),
+                amount=_req_str(m, "amount", mctx),
+                reason=_req_str(m, "reason", mctx, allow_empty=True),
+            )
+        )
+    secrets: List[RevealedSecret] = []
+    for i, s in enumerate(_req_list(data, "revealed_secrets", context)):
+        sctx = f"{context}.revealed_secrets[{i}]"
+        if not isinstance(s, Mapping):
+            raise FactExtractionError(f"{sctx}: 必须是对象。")
+        secrets.append(
+            RevealedSecret(
+                key=_req_str(s, "key", sctx),
+                content=_req_str(s, "content", sctx),
+                first_time=_req(s, "first_time", bool, sctx),
+            )
+        )
+    addressed: List[str] = []
+    for i, k in enumerate(_req_list(data, "addressed_hooks", context)):
+        if not isinstance(k, str) or not k.strip():
+            raise FactExtractionError(f"{context}.addressed_hooks[{i}]: 必须是非空字符串。")
+        addressed.append(k.strip())
+    hooks: List[OpenHook] = []
+    for i, h in enumerate(_req_list(data, "open_hooks", context)):
+        hctx = f"{context}.open_hooks[{i}]"
+        if not isinstance(h, Mapping):
+            raise FactExtractionError(f"{hctx}: 必须是对象。")
+        hooks.append(
+            OpenHook(
+                key=_req_str(h, "key", hctx),
+                content=_req_str(h, "content", hctx),
+                urgent=_req(h, "urgent", bool, hctx),
+            )
+        )
+    conflicts: List[FactConflict] = []
+    for i, cf in enumerate(_req_list(data, "conflicts", context)):
+        cfctx = f"{context}.conflicts[{i}]"
+        if not isinstance(cf, Mapping):
+            raise FactExtractionError(f"{cfctx}: 必须是对象。")
+        sev = _req_str(cf, "severity", cfctx)
+        if sev not in FACT_CONFLICT_SEVERITIES:
+            raise FactExtractionError(f"{cfctx}: severity 必须是 {FACT_CONFLICT_SEVERITIES} 之一，实际 {sev!r}。")
+        conflicts.append(
+            FactConflict(
+                severity=sev,
+                established=_req_str(cf, "established", cfctx),
+                chapter_text=_req_str(cf, "chapter_text", cfctx),
+                explanation=_req_str(cf, "explanation", cfctx),
+            )
+        )
+    summary = _req_str(data, "summary", context)
+    return ChapterFacts(
+        chapter=chapter,
+        start_clock=start,
+        end_clock=end,
+        is_flashback=_req(data, "is_flashback", bool, context),
+        end_location=_req_str(data, "end_location", context, allow_empty=True),
+        characters=characters,
+        items=items,
+        money_events=money,
+        revealed_secrets=secrets,
+        addressed_hooks=addressed,
+        open_hooks=hooks,
+        conflicts=conflicts,
+        summary=summary,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Extractor
+# ---------------------------------------------------------------------------
+
+
+_EXTRACTOR_SYSTEM_PROMPT = """你是网文连载的“事实记录员”。你的工作是只根据本章正文，记录本章确立了哪些事实，并对照“已确立事实”找出矛盾。
+规则：
+1. 只记录正文写明或明确暗示的事实，不猜、不补、不按常理推断。章纲、人设都不是事实来源。
+2. 人物名用正文里的名字；已知人物名单里有的，必须用名单里的写法。
+3. status 只能是 free（自由行动）/ detained（被捕、被铐、被关、被控制）/ injured（受伤但能行动）/ dead / missing（失踪下落不明）。
+4. 时钟：day 是故事内第几天（接着已确立事实里的时钟往下数，正文写“第二天”就加 1）；time 是 24 小时制 HH:MM，正文没给出具体时刻就填空串，不要编。
+5. revealed_secrets：本章揭开的身份、真相、线索。key 用 2～8 个字的固定短语；如果和已揭晓秘密是同一件事，必须沿用原 key，并把 first_time 设为 false。
+6. open_hooks：章末悬而未决、读者等着下一章回应的事，urgent=true 表示下一章必须接（危机当场、人已叩门、刀已架上）。addressed_hooks 列出本章回应了的已有钩子 key。
+7. conflicts：本章正文与“已确立事实”的矛盾，例如已在押的人自由走动且没写怎么出来的、已揭过的身份又被当成新发现、东西已被收走却又出现在原主手里、时间倒流、钱付了两次。
+   severity：P0 = 硬矛盾，读者一眼看出；P1 = 明显不合理；P2 = 小瑕疵。没有就给空数组。
+8. summary：80～200 字，按正文写本章实际发生了什么（不是章纲）。
+只输出一个 JSON 对象，不要任何解释、不要代码块标记。"""
+
+_EXTRACTOR_SCHEMA = """{
+  "start_clock": {"day": 整数, "time": "HH:MM 或空串"},
+  "end_clock": {"day": 整数, "time": "HH:MM 或空串"},
+  "is_flashback": true/false（整章主体是回忆/倒叙才为 true）,
+  "end_location": "章末主角所在地点",
+  "characters": [{"name": "", "status": "free|detained|injured|dead|missing", "location": "", "acted": true/false（本章当下时间线里亲自行动或说话）, "status_change": "本章导致状态变化的事件，没有就空串"}],
+  "items": [{"name": "关键物件", "holder": "章末在谁手里", "transferred": true/false, "transfer_detail": "本章怎么易手的，没有就空串"}],
+  "money_events": [{"payer": "", "payee": "", "amount": "", "reason": ""}],
+  "revealed_secrets": [{"key": "", "content": "", "first_time": true/false}],
+  "addressed_hooks": ["已有钩子的 key"],
+  "open_hooks": [{"key": "", "content": "", "urgent": true/false}],
+  "conflicts": [{"severity": "P0|P1|P2", "established": "已确立事实", "chapter_text": "本章矛盾的原文片段", "explanation": ""}],
+  "summary": ""
+}"""
+
+
+class FactExtractor:
+    """LLM reader that turns a chapter's prose into contract-checked ``ChapterFacts``."""
+
+    def __init__(self, provider: LLMProvider, *, model_label: str = "") -> None:
+        if not callable(getattr(provider, "generate", None)):
+            raise ValueError("FactExtractor provider must implement generate(LLMRequest).")
+        self.provider = provider
+        self.model_label = model_label
+
+    def build_user_prompt(
+        self,
+        *,
+        chapter: int,
+        chapter_text: str,
+        ledger: StoryFactLedger,
+        known_characters: Sequence[str],
+        known_items: Sequence[str],
+    ) -> str:
+        return (
+            f"【已确立事实（截至第 {ledger.last_chapter} 章）】\n{ledger.format_for_prompt()}\n\n"
+            f"【已知人物名单】{'、'.join(known_characters) if known_characters else '（无）'}\n"
+            f"【已知关键物件】{'、'.join(known_items) if known_items else '（无）'}\n\n"
+            f"【输出格式】\n{_EXTRACTOR_SCHEMA}\n\n"
+            f"【第 {chapter} 章正文】\n{chapter_text}\n"
+        )
+
+    def extract(
+        self,
+        *,
+        chapter: int,
+        chapter_text: str,
+        ledger: StoryFactLedger,
+        known_characters: Sequence[str],
+        known_items: Sequence[str],
+        attempt: int = 1,
+    ) -> ChapterFacts:
+        if not chapter_text.strip():
+            raise FactExtractionError(f"Chapter {chapter}: 正文为空，无法抽取事实。")
+        user_prompt = self.build_user_prompt(
+            chapter=chapter,
+            chapter_text=chapter_text,
+            ledger=ledger,
+            known_characters=known_characters,
+            known_items=known_items,
+        )
+        last_error: Optional[str] = None
+        for contract_try in range(1 + MAX_CONTRACT_RETRIES):
+            prompt = user_prompt
+            if last_error is not None:
+                prompt += (
+                    f"\n\n【上一次输出不合格】{last_error}\n请严格按【输出格式】重新输出完整 JSON 对象。"
+                )
+            req = LLMRequest(
+                request_id=f"ch{chapter:04d}_attempt{attempt}_facts_try{contract_try + 1}",
+                chapter=chapter,
+                attempt=attempt,
+                purpose="facts",
+                system_prompt=_EXTRACTOR_SYSTEM_PROMPT,
+                user_prompt=prompt,
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            resp = self.provider.generate(req)
+            if not isinstance(resp, LLMResponse) or not isinstance(resp.content, str):
+                raise FactExtractionError(
+                    f"Chapter {chapter}: provider.generate 必须返回含字符串 content 的 LLMResponse。"
+                )
+            ctx = f"ch{chapter:04d} facts"
+            try:
+                raw_text = _strip_code_fence(resp.content)
+                if not raw_text:
+                    raise FactExtractionError(f"{ctx}: 响应为空。")
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    raise FactExtractionError(f"{ctx}: 不是合法 JSON ({exc})。") from exc
+                facts = parse_chapter_facts_payload(data, chapter=chapter, context=ctx)
+            except FactExtractionError as exc:
+                last_error = str(exc)
+                continue
+            facts.model = str(resp.model or self.model_label)
+            return facts
+        raise FactExtractionError(
+            f"Chapter {chapter}: 事实抽取连续 {1 + MAX_CONTRACT_RETRIES} 次不符合 JSON 契约，最后错误：{last_error}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic checks
+# ---------------------------------------------------------------------------
+
+
+def _violation(rule_id: str, matched: str, snippet: str, hint: str) -> Violation:
+    return Violation(
+        rule_id=rule_id,
+        category="story_facts",
+        severity="CRITICAL",
+        matched_text=matched[:120],
+        line_number=0,
+        context_snippet=snippet[:300],
+        fix_hint=hint,
+    )
+
+
+def check_facts_against_plan(
+    facts: ChapterFacts,
+    scene: SceneOutline,
+    project: NovelProject,
+) -> List[Violation]:
+    """Outline vs prose alignment: what the outline says happens must be what the prose shows."""
+    violations: List[Violation] = []
+    char_names = {cid: c.name for cid, c in project.characters.items()}
+
+    pov_name = char_names.get(scene.pov_character, scene.pov_character)
+    pov_fact = facts.character(pov_name)
+    if pov_fact is None:
+        violations.append(
+            _violation(
+                "FACT_PLAN_POV_ABSENT",
+                pov_name,
+                f"第 {scene.chapter} 章视角人物 {pov_name} 不在正文事实里。",
+                f"本章是 {pov_name} 的视角，正文必须让 {pov_name} 在场并行动。",
+            )
+        )
+
+    for mut in scene.character_mutations:
+        expected = _PLAN_STATUS_TO_FACT.get(str(mut.status or ""))
+        if not expected:
+            continue
+        name = char_names.get(mut.character_id, mut.character_id)
+        cf = facts.character(name)
+        if cf is None or cf.status not in expected:
+            actual = "未出现" if cf is None else _STATUS_LABELS.get(cf.status, cf.status)
+            violations.append(
+                _violation(
+                    "FACT_PLAN_CHAR_STATUS",
+                    name,
+                    f"章纲要求 {name} 本章变为 {mut.status}，正文事实为：{actual}。",
+                    f"按章纲写清 {name} 的结局（{mut.status}），不要省略或改写。",
+                )
+            )
+
+    for am in scene.post_scene_asset_mutations:
+        if not am.holder:
+            continue
+        asset = project.assets.get(am.asset_id)
+        if asset is None:
+            continue
+        expected_holder = char_names.get(am.holder, am.holder)
+        item = next((i for i in facts.items if i.name == asset.name), None)
+        if item is None or item.holder != expected_holder:
+            actual_holder = "未在正文中交代" if item is None else item.holder
+            violations.append(
+                _violation(
+                    "FACT_PLAN_ITEM_HOLDER",
+                    asset.name,
+                    f"章纲要求本章结束时 {asset.name} 在 {expected_holder} 手里，正文：{actual_holder}。",
+                    f"正文里要写清 {asset.name} 怎么到了 {expected_holder} 手里。",
+                )
+            )
+    return violations

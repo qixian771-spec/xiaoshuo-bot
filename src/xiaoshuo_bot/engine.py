@@ -61,6 +61,15 @@ from .outline_gate import (
 )
 from .quality_rules import RuleHit, _validate_keywords, run_l1_checks
 from .reporter import generate_html_dashboard, generate_markdown_report
+from .story_facts import (
+    ChapterFacts,
+    FactExtractor,
+    StoryFactLedger,
+    check_facts_against_plan,
+    fact_snapshot_path,
+    load_fact_snapshot,
+    save_fact_snapshot,
+)
 from .state import (
     ForeshadowEvidenceMissingError,
     LockedChapterTamperedError,
@@ -581,7 +590,13 @@ class NovelGenerationEngine:
         enforce_volume_health_gate: Optional[bool] = None,
         continuity_judge: Optional[PairwiseJudge] = None,
         enforce_continuity_gate: Optional[bool] = None,
+        fact_extractor: Optional[FactExtractor] = None,
     ) -> None:
+        if fact_extractor is not None and not isinstance(fact_extractor, FactExtractor):
+            raise ValueError(
+                "fact_extractor must be a FactExtractor instance or None, "
+                f"got {type(fact_extractor).__name__}."
+            )
         if blueprint is not None and not isinstance(blueprint, BookBlueprint):
             raise ValueError(
                 f"blueprint must be a BookBlueprint or None, got {type(blueprint).__name__}."
@@ -721,6 +736,8 @@ class NovelGenerationEngine:
         self.volume_health_judge: Optional[PairwiseJudge] = resolved_volume_health_judge
         self.continuity_judge: Optional[PairwiseJudge] = continuity_judge
         self.enforce_continuity_gate: bool = effective_enforce_continuity_gate
+        self.fact_extractor: Optional[FactExtractor] = fact_extractor
+        self.fact_ledger: StoryFactLedger = StoryFactLedger()
         self.incidents: List[ProductionIncident] = []
 
     def _emit(
@@ -1178,6 +1195,9 @@ class NovelGenerationEngine:
         # Normalize current_chapter for legacy v1 snapshots lacking current_chapter field
         if self.state.current_chapter == 0 and self.state.completed_chapters:
             self.state.current_chapter = max(self.state.completed_chapters)
+        if self.fact_extractor is not None:
+            # No guessing: a predecessor without a story-fact snapshot is a hard error.
+            self.fact_ledger, _ = load_fact_snapshot(snapshots_dir, predecessor_chapter)
 
         mem_path = _resolve_memory_path(snapshots_dir, predecessor_chapter)
         scene_map = {s.chapter: s for s in self.project.scenes}
@@ -1240,16 +1260,40 @@ class NovelGenerationEngine:
                 self.state.chapter_hashes[scene.chapter] = _compute_sha256(existing_text)
                 self.state.locked_chapters.append(scene.chapter)
 
+        chapter_facts: Optional[ChapterFacts] = None
+        if self.fact_extractor is not None:
+            if fact_snapshot_path(snapshots_dir, scene.chapter).is_file():
+                self.fact_ledger, chapter_facts = load_fact_snapshot(snapshots_dir, scene.chapter)
+            else:
+                chapter_facts = self._extract_chapter_facts(scene, existing_text, attempt=1)
+                self.fact_ledger = self.fact_ledger.apply(chapter_facts)
+                save_fact_snapshot(snapshots_dir, self.fact_ledger, chapter_facts)
+
         state_diff = self.state.advance_after_chapter(scene, existing_text)
         # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
         self.memory.record_chapter(
             scene.chapter,
             existing_text,
             virtual_day=self.state.virtual_day,
+            summary=chapter_facts.summary if chapter_facts is not None else "",
             scene=scene,
             entity_names=self._entity_names_map(),
         )
         return state_diff
+
+    def _extract_chapter_facts(
+        self, scene: SceneOutline, text: str, *, attempt: int
+    ) -> ChapterFacts:
+        if self.fact_extractor is None:
+            raise RuntimeError("_extract_chapter_facts called without a fact_extractor.")
+        return self.fact_extractor.extract(
+            chapter=scene.chapter,
+            chapter_text=text,
+            ledger=self.fact_ledger,
+            known_characters=[c.name for c in self.project.characters.values()],
+            known_items=[a.name for a in self.project.assets.values()],
+            attempt=attempt,
+        )
 
     def _evaluate_ledger_and_continuity_gates(
         self,
@@ -1481,12 +1525,19 @@ class NovelGenerationEngine:
             target_init_snap = snapshots_dir / "chapter_0000_initial.json"
             self.state.save_snapshot(target_init_snap)
             self.memory.save(_resolve_memory_path(snapshots_dir, 0))
+            if self.fact_extractor is not None:
+                facts0 = fact_snapshot_path(snapshots_dir, 0)
+                if facts0.exists():
+                    _archive_file(facts0, self.output_dir, run_stamp)
+                save_fact_snapshot(snapshots_dir, StoryFactLedger(), None)
         elif initial_snap_path is None:
             target_init_snap = snapshots_dir / "chapter_0000_initial.json"
             self.state.save_snapshot(target_init_snap)
             mem0 = _resolve_memory_path(snapshots_dir, 0)
             if not mem0.exists():
                 self.memory.save(mem0)
+        if self.fact_extractor is not None and not fact_snapshot_path(snapshots_dir, 0).exists():
+            save_fact_snapshot(snapshots_dir, StoryFactLedger(), None)
 
         chapter_summaries: List[Dict[str, Any]] = []
         consecutive_failures: int = 0
@@ -2540,224 +2591,282 @@ class NovelGenerationEngine:
                         },
                     )
 
-                if self.critic_polisher is not None:
-                    try:
-                        author_note = self.critic_polisher.generate_author_note(
-                            candidate_text,
-                            scene=scene,
-                            project_meta=self.project.meta,
-                            chapter=scene.chapter,
-                        )
-                    except (LLMError, CriticResponseParseError, AuthorNoteViolationError) as exc:
-                        author_note = ""
-                        self._record_degradation(
-                            scene,
-                            attempt,
-                            stage="AUTHOR_NOTE_FAILED",
-                            exc=exc,
-                            action_taken="Author note generation failed -> empty author_note",
-                            incidents_jsonl=incidents_jsonl,
-                        )
-
-                self._emit(
-                    on_progress,
-                    SSE_PIPELINE_STAGE,
-                    {
-                        "chapter": scene.chapter,
-                        "stage": "lock",
-                        "status": "running",
-                        "attempt": attempt,
-                        "max_attempts": max_attempts,
-                        "char_count": int(report.char_count),
-                        "detail": "写入章节哈希并推进世界状态快照",
-                    },
-                )
-
-                print(
-                    f"[Engine] Chapter {scene.chapter:04d} PASSED AI-TIC-CHECK "
-                    f"({report.char_count} chars, {report.paragraph_count} paragraphs, attempt {attempt})",
-                    flush=True,
-                )
-
-                ch_filename = format_chapter_filename(scene.chapter)
-                ch_path = chapters_dir / ch_filename
-                legacy_path = chapters_dir / f"chapter_{scene.chapter:02d}.txt"
-                if legacy_path != ch_path and legacy_path.exists():
-                    _archive_file(legacy_path, self.output_dir, run_stamp)
-
-                _write_text_atomic(
-                    ch_path,
-                    candidate_text,
-                    output_dir=self.output_dir,
-                    archive_stamp=run_stamp,
-                    require_nonempty=True,
-                )
-
-                public_title = (scene.public_title or scene.internal_title).strip()
-                artifact = ChapterArtifact(
-                    chapter=scene.chapter,
-                    public_title=public_title,
-                    body=candidate_text,
-                    author_note=author_note,
-                    sha256=_compute_sha256(candidate_text),
-                    locked=scene.locked,
-                    scene_id=scene.scene_id,
-                )
-                chapter_switches = (
-                    [
-                        ev.to_dict()
-                        for ev in self.provider.get_model_switch_history()[switch_idx_start:]
-                        if ev.chapter in (0, scene.chapter)
-                    ]
-                    if isinstance(self.provider, RoleModelRouter)
-                    else []
-                )
-                actual_model = str(llm_resp.model or "").strip()
-                critic_model = str(critic_eval.model or "").strip() if critic_eval is not None else ""
-                polisher_model = str(polish_res.model or "").strip() if polish_res is not None else ""
-                l1_warning_dicts = [
-                    h.to_dict()
-                    for h in l1_hits
-                    if str(h.severity).upper() != "CRITICAL"
-                ]
-                if l1_warning_dicts:
+                chapter_facts: Optional[ChapterFacts] = None
+                if self.fact_extractor is not None:
+                    self._emit(
+                        on_progress,
+                        SSE_PIPELINE_STAGE,
+                        {
+                            "chapter": scene.chapter,
+                            "stage": "facts",
+                            "status": "running",
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "detail": "读回正文，抽取并核对事实",
+                        },
+                    )
+                    chapter_facts = self._extract_chapter_facts(
+                        scene, candidate_text, attempt=attempt
+                    )
+                    fact_violations = check_facts_against_plan(
+                        chapter_facts, scene, self.project
+                    )
                     _write_json_atomic(
-                        audit_dir / f"ch{scene.chapter:04d}_l1_warnings.json",
+                        audit_dir / f"ch{scene.chapter:04d}_attempt{attempt}_facts.json",
                         {
                             "chapter": scene.chapter,
                             "attempt": attempt,
-                            "warnings": l1_warning_dicts,
+                            "passed": not fact_violations,
+                            "facts": chapter_facts.to_dict(),
+                            "violations": [v.to_dict() for v in fact_violations],
                         },
                     )
-                meta_payload = {
-                    **artifact.to_dict(),
-                    "model": actual_model,
-                    "writer_model": actual_model,
-                    "critic_model": critic_model,
-                    "polisher_model": polisher_model,
-                    "model_switches": chapter_switches,
-                    "l1_warnings": l1_warning_dicts,
-                    "updated_at": _now_shanghai_iso(),
-                }
-                if critic_eval is not None:
-                    meta_payload["critic_score"] = critic_eval.overall_score
-                if pre_polish_eval is not None:
-                    meta_payload["pre_polish_critic_score"] = pre_polish_eval.overall_score
-                if polish_res is not None and pre_polish_eval is not None and post_polish_eval is not None:
-                    meta_payload["polish_score_delta"] = round(
-                        post_polish_eval.overall_score - pre_polish_eval.overall_score, 2
+                    if fact_violations:
+                        report.violations.extend(fact_violations)
+                        report.passed = False
+                    self._emit(
+                        on_progress,
+                        SSE_PIPELINE_STAGE,
+                        {
+                            "chapter": scene.chapter,
+                            "stage": "facts",
+                            "status": "done" if report.passed else "failed",
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "detail": (
+                                "事实核对通过"
+                                if report.passed
+                                else f"事实对不上 {len(fact_violations)} 处 · 打回重写"
+                            ),
+                        },
                     )
-                meta_path = _chapter_meta_path(chapters_dir, scene.chapter)
-                _write_json_atomic(
-                    meta_path,
-                    meta_payload,
-                    output_dir=self.output_dir,
-                    archive_stamp=run_stamp,
-                )
 
-                state_diff = self.state.advance_after_chapter(scene, candidate_text)
-                # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
-                self.memory.record_chapter(
-                    scene.chapter,
-                    candidate_text,
-                    virtual_day=self.state.virtual_day,
-                    scene=scene,
-                    entity_names=self._entity_names_map(),
-                )
+                if report.passed:
+                    if self.critic_polisher is not None:
+                        try:
+                            author_note = self.critic_polisher.generate_author_note(
+                                candidate_text,
+                                scene=scene,
+                                project_meta=self.project.meta,
+                                chapter=scene.chapter,
+                            )
+                        except (LLMError, CriticResponseParseError, AuthorNoteViolationError) as exc:
+                            author_note = ""
+                            self._record_degradation(
+                                scene,
+                                attempt,
+                                stage="AUTHOR_NOTE_FAILED",
+                                exc=exc,
+                                action_taken="Author note generation failed -> empty author_note",
+                                incidents_jsonl=incidents_jsonl,
+                            )
 
-                snap_path = snapshots_dir / f"chapter_{scene.chapter:04d}_after.json"
-                legacy_snap = snapshots_dir / f"chapter_{scene.chapter:02d}_after.json"
-                if legacy_snap != snap_path and legacy_snap.exists():
-                    _archive_file(legacy_snap, self.output_dir, run_stamp)
-                if snap_path.exists():
-                    _archive_file(snap_path, self.output_dir, run_stamp)
-                self.state.save_snapshot(snap_path)
+                    self._emit(
+                        on_progress,
+                        SSE_PIPELINE_STAGE,
+                        {
+                            "chapter": scene.chapter,
+                            "stage": "lock",
+                            "status": "running",
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "char_count": int(report.char_count),
+                            "detail": "写入章节哈希并推进世界状态快照",
+                        },
+                    )
 
-                mem_path = _resolve_memory_path(snapshots_dir, scene.chapter)
-                if mem_path.exists():
-                    _archive_file(mem_path, self.output_dir, run_stamp)
-                self.memory.save(mem_path)
+                    print(
+                        f"[Engine] Chapter {scene.chapter:04d} PASSED AI-TIC-CHECK "
+                        f"({report.char_count} chars, {report.paragraph_count} paragraphs, attempt {attempt})",
+                        flush=True,
+                    )
 
-                print(
-                    f"[Engine] Chapter {scene.chapter:04d} LOCKED sha256:{artifact.sha256[:12]} "
-                    f"({report.char_count} chars, model={actual_model or 'unknown'})",
-                    flush=True,
-                )
-                self._emit(
-                    on_progress,
-                    SSE_PIPELINE_STAGE,
-                    {
-                        "chapter": scene.chapter,
-                        "stage": "lock",
-                        "status": "done",
-                        "attempt": attempt,
-                        "max_attempts": max_attempts,
-                        "char_count": int(report.char_count),
-                        "sha256_prefix": artifact.sha256[:12],
+                    ch_filename = format_chapter_filename(scene.chapter)
+                    ch_path = chapters_dir / ch_filename
+                    legacy_path = chapters_dir / f"chapter_{scene.chapter:02d}.txt"
+                    if legacy_path != ch_path and legacy_path.exists():
+                        _archive_file(legacy_path, self.output_dir, run_stamp)
+
+                    _write_text_atomic(
+                        ch_path,
+                        candidate_text,
+                        output_dir=self.output_dir,
+                        archive_stamp=run_stamp,
+                        require_nonempty=True,
+                    )
+
+                    public_title = (scene.public_title or scene.internal_title).strip()
+                    artifact = ChapterArtifact(
+                        chapter=scene.chapter,
+                        public_title=public_title,
+                        body=candidate_text,
+                        author_note=author_note,
+                        sha256=_compute_sha256(candidate_text),
+                        locked=scene.locked,
+                        scene_id=scene.scene_id,
+                    )
+                    chapter_switches = (
+                        [
+                            ev.to_dict()
+                            for ev in self.provider.get_model_switch_history()[switch_idx_start:]
+                            if ev.chapter in (0, scene.chapter)
+                        ]
+                        if isinstance(self.provider, RoleModelRouter)
+                        else []
+                    )
+                    actual_model = str(llm_resp.model or "").strip()
+                    critic_model = str(critic_eval.model or "").strip() if critic_eval is not None else ""
+                    polisher_model = str(polish_res.model or "").strip() if polish_res is not None else ""
+                    l1_warning_dicts = [
+                        h.to_dict()
+                        for h in l1_hits
+                        if str(h.severity).upper() != "CRITICAL"
+                    ]
+                    if l1_warning_dicts:
+                        _write_json_atomic(
+                            audit_dir / f"ch{scene.chapter:04d}_l1_warnings.json",
+                            {
+                                "chapter": scene.chapter,
+                                "attempt": attempt,
+                                "warnings": l1_warning_dicts,
+                            },
+                        )
+                    meta_payload = {
+                        **artifact.to_dict(),
                         "model": actual_model,
-                        "detail": f"LOCKED sha256:{artifact.sha256[:10]}",
-                    },
-                )
-                self._emit(
-                    on_progress,
-                    SSE_CHAPTER_STOCKPILED,
-                    {
+                        "writer_model": actual_model,
+                        "critic_model": critic_model,
+                        "polisher_model": polisher_model,
+                        "model_switches": chapter_switches,
+                        "l1_warnings": l1_warning_dicts,
+                        "updated_at": _now_shanghai_iso(),
+                    }
+                    if critic_eval is not None:
+                        meta_payload["critic_score"] = critic_eval.overall_score
+                    if pre_polish_eval is not None:
+                        meta_payload["pre_polish_critic_score"] = pre_polish_eval.overall_score
+                    if polish_res is not None and pre_polish_eval is not None and post_polish_eval is not None:
+                        meta_payload["polish_score_delta"] = round(
+                            post_polish_eval.overall_score - pre_polish_eval.overall_score, 2
+                        )
+                    meta_path = _chapter_meta_path(chapters_dir, scene.chapter)
+                    _write_json_atomic(
+                        meta_path,
+                        meta_payload,
+                        output_dir=self.output_dir,
+                        archive_stamp=run_stamp,
+                    )
+
+                    state_diff = self.state.advance_after_chapter(scene, candidate_text)
+                    # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
+                    self.memory.record_chapter(
+                        scene.chapter,
+                        candidate_text,
+                        virtual_day=self.state.virtual_day,
+                        summary=chapter_facts.summary if chapter_facts is not None else "",
+                        scene=scene,
+                        entity_names=self._entity_names_map(),
+                    )
+                    if chapter_facts is not None:
+                        self.fact_ledger = self.fact_ledger.apply(chapter_facts)
+                        facts_path = fact_snapshot_path(snapshots_dir, scene.chapter)
+                        if facts_path.exists():
+                            _archive_file(facts_path, self.output_dir, run_stamp)
+                        save_fact_snapshot(snapshots_dir, self.fact_ledger, chapter_facts)
+
+                    snap_path = snapshots_dir / f"chapter_{scene.chapter:04d}_after.json"
+                    legacy_snap = snapshots_dir / f"chapter_{scene.chapter:02d}_after.json"
+                    if legacy_snap != snap_path and legacy_snap.exists():
+                        _archive_file(legacy_snap, self.output_dir, run_stamp)
+                    if snap_path.exists():
+                        _archive_file(snap_path, self.output_dir, run_stamp)
+                    self.state.save_snapshot(snap_path)
+
+                    mem_path = _resolve_memory_path(snapshots_dir, scene.chapter)
+                    if mem_path.exists():
+                        _archive_file(mem_path, self.output_dir, run_stamp)
+                    self.memory.save(mem_path)
+
+                    print(
+                        f"[Engine] Chapter {scene.chapter:04d} LOCKED sha256:{artifact.sha256[:12]} "
+                        f"({report.char_count} chars, model={actual_model or 'unknown'})",
+                        flush=True,
+                    )
+                    self._emit(
+                        on_progress,
+                        SSE_PIPELINE_STAGE,
+                        {
+                            "chapter": scene.chapter,
+                            "stage": "lock",
+                            "status": "done",
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "char_count": int(report.char_count),
+                            "sha256_prefix": artifact.sha256[:12],
+                            "model": actual_model,
+                            "detail": f"LOCKED sha256:{artifact.sha256[:10]}",
+                        },
+                    )
+                    self._emit(
+                        on_progress,
+                        SSE_CHAPTER_STOCKPILED,
+                        {
+                            "chapter": scene.chapter,
+                            "char_count": report.char_count,
+                            "sha256": artifact.sha256,
+                            "locked": artifact.locked,
+                            "model": actual_model,
+                        },
+                    )
+
+                    return {
                         "chapter": scene.chapter,
+                        "volume": scene.volume,
+                        "scene_id": scene.scene_id,
+                        "internal_title": scene.internal_title,
+                        "public_title": public_title,
+                        "pov_character": self.project.characters[scene.pov_character].name,
+                        "attempts_used": attempt,
+                        "rewrites_triggered": attempt - 1,
                         "char_count": report.char_count,
+                        "paragraph_count": report.paragraph_count,
+                        "first_char": candidate_text[0],
+                        "opening_preview": candidate_text[:68].replace("\n", " "),
+                        "ending_preview": candidate_text[-68:].replace("\n", " "),
+                        "model": actual_model,
+                        "writer_model": actual_model,
+                        "critic_model": critic_model,
+                        "polisher_model": polisher_model,
+                        "model_switches": chapter_switches,
+                        "latency_sec": llm_resp.latency_sec,
+                        "chapter_file": str(ch_path),
+                        "meta_file": str(meta_path),
+                        "author_note": author_note,
                         "sha256": artifact.sha256,
                         "locked": artifact.locked,
-                        "model": actual_model,
-                    },
-                )
-
-                return {
-                    "chapter": scene.chapter,
-                    "volume": scene.volume,
-                    "scene_id": scene.scene_id,
-                    "internal_title": scene.internal_title,
-                    "public_title": public_title,
-                    "pov_character": self.project.characters[scene.pov_character].name,
-                    "attempts_used": attempt,
-                    "rewrites_triggered": attempt - 1,
-                    "char_count": report.char_count,
-                    "paragraph_count": report.paragraph_count,
-                    "first_char": candidate_text[0],
-                    "opening_preview": candidate_text[:68].replace("\n", " "),
-                    "ending_preview": candidate_text[-68:].replace("\n", " "),
-                    "model": actual_model,
-                    "writer_model": actual_model,
-                    "critic_model": critic_model,
-                    "polisher_model": polisher_model,
-                    "model_switches": chapter_switches,
-                    "latency_sec": llm_resp.latency_sec,
-                    "chapter_file": str(ch_path),
-                    "meta_file": str(meta_path),
-                    "author_note": author_note,
-                    "sha256": artifact.sha256,
-                    "locked": artifact.locked,
-                    "critic_evaluation": critic_eval.to_dict() if critic_eval is not None else None,
-                    "polish_summary": (
-                        {
-                            "replaced_indices": list(polish_res.replaced_indices),
-                            "model": polish_res.model,
-                            **(
-                                {
-                                    "pre_polish_score": pre_polish_eval.overall_score,
-                                    "post_polish_score": post_polish_eval.overall_score,
-                                    "score_delta": round(
-                                        post_polish_eval.overall_score - pre_polish_eval.overall_score, 2
-                                    ),
-                                }
-                                if pre_polish_eval is not None and post_polish_eval is not None
-                                else {}
-                            ),
-                        }
-                        if polish_res is not None
-                        else None
-                    ),
-                    "l1_warnings": l1_warning_dicts,
-                    "state_transitions": state_diff,
-                }
+                        "critic_evaluation": critic_eval.to_dict() if critic_eval is not None else None,
+                        "polish_summary": (
+                            {
+                                "replaced_indices": list(polish_res.replaced_indices),
+                                "model": polish_res.model,
+                                **(
+                                    {
+                                        "pre_polish_score": pre_polish_eval.overall_score,
+                                        "post_polish_score": post_polish_eval.overall_score,
+                                        "score_delta": round(
+                                            post_polish_eval.overall_score - pre_polish_eval.overall_score, 2
+                                        ),
+                                    }
+                                    if pre_polish_eval is not None and post_polish_eval is not None
+                                    else {}
+                                ),
+                            }
+                            if polish_res is not None
+                            else None
+                        ),
+                        "l1_warnings": l1_warning_dicts,
+                        "state_transitions": state_diff,
+                    }
 
             # Record Production Incident & trigger automatic rewrite
             incident = ProductionIncident(
