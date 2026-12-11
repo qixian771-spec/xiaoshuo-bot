@@ -398,7 +398,9 @@ class TestPillar3CompilerProseUpgrades(unittest.TestCase):
             proj.scenes[1], state, recent_chapter_texts=("第1章正文。",)
         )
         self.assertIn("给道具做体检", sys_ch2)
-        self.assertIn("每写 250～350 字", sys_ch2)
+        self.assertNotIn("每写 250～350 字", sys_ch2)
+        self.assertIn("严禁为了“加剧情”临时编出章纲以外的新事件", sys_ch2)
+        self.assertIn("章末钩子必须从本章已经写出的冲突", sys_ch2)
         self.assertIn("严禁连续 4 句以上全是 6～12 字的碎片短句", sys_ch2)
         self.assertIn("每章首屏前 200 字", sys_ch2)
 

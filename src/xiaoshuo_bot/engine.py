@@ -59,7 +59,7 @@ from .outline_gate import (
     OutlineRepetitionGateError,
     assert_volume_outline_passed,
 )
-from .quality_rules import RuleHit, _validate_keywords, run_l1_checks
+from .quality_rules import RuleHit, _validate_keywords, check_candidate_repetition, run_l1_checks
 from .reporter import generate_html_dashboard, generate_markdown_report
 from .story_facts import (
     ChapterFacts,
@@ -812,25 +812,32 @@ class NovelGenerationEngine:
         candidate_text: str,
         chapters_dir: Path,
     ) -> Tuple[List[Violation], List[RuleHit]]:
-        """Run deterministic L1 cross-chapter checks without mutating state or writing files."""
-        if self.blueprint is None:
-            return [], []
+        """Run deterministic L1 cross-chapter checks without mutating state or writing files.
 
+        The candidate-repetition check (stock actions, signature actions) always runs; the
+        blueprint-driven rules run when the book has a blueprint.
+        """
         l1_chapters: List[Tuple[int, str]] = []
         for ch_no, ch_path in _scan_completed_chapters(chapters_dir):
             if ch_no < scene.chapter:
                 l1_chapters.append((ch_no, ch_path.read_text(encoding="utf-8").rstrip()))
         l1_chapters.append((scene.chapter, candidate_text))
 
-        projected_balances = self._project_ledger_balances(scene)
-        hits = run_l1_checks(
-            l1_chapters,
-            characters=self.project.characters,
-            blueprint_scale_rules=[r.to_dict() for r in self.blueprint.scale_rules],
-            selling_point_keywords=list(self.blueprint.premise.selling_point_keywords),
-            ledger_balances=projected_balances,
-            core_selling_point_keywords=self.core_selling_point_keywords,
+        hits = check_candidate_repetition(
+            l1_chapters, candidate_chapter=scene.chapter, characters=self.project.characters
         )
+        if self.blueprint is not None:
+            projected_balances = self._project_ledger_balances(scene)
+            hits.extend(
+                run_l1_checks(
+                    l1_chapters,
+                    characters=self.project.characters,
+                    blueprint_scale_rules=[r.to_dict() for r in self.blueprint.scale_rules],
+                    selling_point_keywords=list(self.blueprint.premise.selling_point_keywords),
+                    ledger_balances=projected_balances,
+                    core_selling_point_keywords=self.core_selling_point_keywords,
+                )
+            )
 
         violations: List[Violation] = []
         for hit in hits:

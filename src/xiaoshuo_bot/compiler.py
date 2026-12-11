@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple
 
 from .anchor_cooldown import cooling_anchors
+from .quality_rules import overused_stock_phrases
 from .blueprint import BookBlueprint
 from .genres import GenreRecipe, get_genre
 from .memory import MemoryPyramid
@@ -389,6 +390,7 @@ class PromptCompiler:
         pov_char = self.project.characters[scene.pov_character]
         recipe = self._resolve_genre_recipe()
         cooling_by_char = cooling_anchors(validated_recent_texts, self.project.characters)
+        overused_phrases = overused_stock_phrases(validated_recent_texts)
 
         character_traits = self._format_character_section(
             scene, state, pov_mode, cooling_by_char=cooling_by_char
@@ -597,10 +599,11 @@ class PromptCompiler:
                 "紧接 4～12 字的刀锋短句砸出反转或金句爆点，自然拉高节奏爆发力（Burstiness σ >= 12）。\n"
                 "- **零拖沓与反「给道具做体检」铁律**：同一物件（茶杯、铜钱、罗盘、手机、工具等）在同一场景内严禁无新信息增量地反复拿起、放下、擦拭或摆弄超过 1 次；"
                 "严禁把上一段已经说透的条件、金额、威胁或结论换个说法再复读一遍；"
-                "每写 250～350 字必须落地至少 1 个实质剧情增量（新破绽暴露 / 信息差反转 / 筹码加码 / 当场打脸或利益易手 / 更高阶威胁逼近）。\n"
+                "每一段都要推进 [Scene_Context] 里列出的本章事件，严禁为了“加剧情”临时编出章纲以外的新事件、新人物、新道具或新证据。\n"
                 f"- **爆款追读与爽点兑现铁律**：{ch1_hook_rule}"
                 "章中必须清晰写出「轻视/压迫 → 主角亮底牌一针见血反击 → 当场见效（震慑、破局、收益或认知反转）」的爽感闭环，并在反转、金额、金句处留出 1～2 处天然段评吐槽点；"
                 "严禁章末出现“一夜无话/沉沉睡去/圆满解决/期待明天”泄气收尾，必须在强悬念或新冲突露头时断章；"
+                "章末钩子必须从本章已经写出的冲突、证据或人物行动里长出来，严禁结尾凭空冒出章纲没有的新人物、新威胁或新道具；"
                 "严禁对死敌或加害者无代价原谅、替加害者求情或大段道德说教（反圣母铁律）。"
             )
 
@@ -682,6 +685,13 @@ class PromptCompiler:
                 f"{previous_chapter_text}\n\n"
             )
 
+        overused_line = (
+            "  - 最近几章已经用滥的套路动作，本章禁止再写："
+            + "、".join(f"「{p}」" for p in overused_phrases)
+            + "。\n"
+            if overused_phrases
+            else ""
+        )
         user_prompt = (
             "## 2. 资产与五维世界状态 (Asset & 5D World State) - 由系统动态注入\n"
             "### [Character_Identity_Anchor]\n"
@@ -701,6 +711,11 @@ class PromptCompiler:
             "  - 总结腔/升华词（如：“这一刻，命运的齿轮…”、“历史的车轮”、“总而言之”、“由此可见”、“某种意义上”、“不得不说”、“仿佛在诉说着”、“一切才刚刚开始”）。\n"
             "  - 身体反应套路与网文虚词（如：“不禁一愣”、“微微一愣”、“心中一紧”、“心头一震”、“眸光微闪”、“瞳孔微缩”、“眼底闪过一丝”、“嘴角勾起一抹”、“倒吸一口凉气”、“苦笑一声”、“喃喃自语”、独立副词“不禁”，以及“三分薄凉”、“空气仿佛凝固”、“微不可察地”、“犹如实质般的杀意”、“声音淬了冰”、“大提琴般的嗓音”、“神色晦暗不明”）。\n"
             "  - 结构化对称与廉价路人震惊（如：“不是A，而是B”、“并非A，而是B”、“与其说是A，不如说是B”、“是……，是……，是……”三连排比、“没有……，没有……，只有……”；禁止高频堆砌“全场鸦雀无声/一片哗然/恐怖如斯”）。\n"
+            "- **防重复与防吃书**：\n"
+            "  - 每个角色的招牌动作一章最多出现 1 次，并且要换成贴合此刻的具体写法，严禁照抄 [Character_Identity_Anchor] 里的设定原句。\n"
+            f"{overused_line}"
+            "  - 本章出现的关键道具、证据、钱物必须是前文已有的（见 [Current_Asset_State] / [Established_Facts]），或在本章写清来历，严禁凭空掏出。\n"
+            "  - 章纲没要求本章揭晓的秘密和伏笔，本章只能留疑点，严禁借人物之口或旁白提前说破。\n"
             "- **强制检查**：写完后，全文扫描是否出现上述禁用表达、过期称谓、死人施动、余额透支或违规地名机构。命中任意 CRITICAL 项，视为生产事故，自动触发重写。\n\n"
             f"{golden_three_block}"
             "## 4. 任务执行流 (Task Flow)\n"

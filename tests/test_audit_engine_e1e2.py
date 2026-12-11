@@ -414,3 +414,20 @@ class TestAuditM12ProviderEnv(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCardE4RepetitionGateWithoutBlueprint(unittest.TestCase):
+    def test_stock_phrase_gate_runs_without_blueprint(self) -> None:
+        proj = _project(scenes=[_scene(i) for i in range(1, 7)])
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = NovelGenerationEngine(proj, _ScriptedProvider([]), tmp, checker=_PassChecker())
+            self.assertIsNone(engine.blueprint)
+            chapters_dir = Path(tmp) / "chapters"
+            chapters_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(1, 6):
+                (chapters_dir / f"chapter_{i:04d}.txt").write_text(f"第{i}章。他点了点头。", encoding="utf-8")
+            violations, hits = engine._evaluate_l1_gate(proj.scenes[5], "他又点了点头。", chapters_dir)
+            self.assertEqual([h.rule_id for h in hits], ["QR_STOCK_PHRASE"])
+            self.assertEqual(violations[0].severity, "CRITICAL")
+            clean, _ = engine._evaluate_l1_gate(proj.scenes[5], "他转身出门。", chapters_dir)
+            self.assertEqual(clean, [])

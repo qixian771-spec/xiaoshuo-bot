@@ -343,3 +343,52 @@ class TestQRSellingPointDrift(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCandidateRepetition(unittest.TestCase):
+    """Card E4: stock actions and signature actions, checked for the candidate chapter only."""
+
+    def setUp(self) -> None:
+        from xiaoshuo_bot.quality_rules import check_candidate_repetition, overused_stock_phrases
+
+        self.check = check_candidate_repetition
+        self.overused = overused_stock_phrases
+        self.chars = {"mc": _make_char("mc", "林舟", {"紧张": "用拇指慢慢摩挲旧铜钱的边缘"})}
+
+    def test_stock_phrase_in_too_many_recent_chapters_blocks_candidate(self) -> None:
+        chapters = [(i, f"第{i}章。他点了点头，转身出门。") for i in range(1, 6)]
+        hits = self.check(chapters, candidate_chapter=5, characters=self.chars)
+        self.assertEqual([h.rule_id for h in hits], ["QR_STOCK_PHRASE"])
+        self.assertEqual(hits[0].value["window_chapters"], [1, 2, 3, 4, 5])
+
+    def test_stock_phrase_within_limits_passes(self) -> None:
+        chapters = [(1, "他点了点头。"), (2, "雨停了。"), (3, "她点了点头，又点了点头。")]
+        self.assertEqual(self.check(chapters, candidate_chapter=3, characters=self.chars), [])
+
+    def test_stock_phrase_three_times_in_one_chapter_blocks(self) -> None:
+        chapters = [(1, "他没说话。她也没说话。两个人都没说话。")]
+        hits = self.check(chapters, candidate_chapter=1, characters=self.chars)
+        self.assertEqual(hits[0].rule_id, "QR_STOCK_PHRASE")
+        self.assertEqual(hits[0].value["in_chapter"], 3)
+
+    def test_old_chapters_alone_do_not_block_a_clean_candidate(self) -> None:
+        chapters = [(i, "他点了点头。") for i in range(1, 8)] + [(8, "他转身出门。")]
+        self.assertEqual(self.check(chapters, candidate_chapter=8, characters=self.chars), [])
+
+    def test_signature_action_copied_twice_in_chapter_blocks(self) -> None:
+        text = "林舟用拇指慢慢摩挲旧铜钱的边缘。片刻后他又用拇指慢慢摩挲旧铜钱的边缘。"
+        hits = self.check([(1, text)], candidate_chapter=1, characters=self.chars)
+        self.assertEqual([h.rule_id for h in hits], ["QR_ANCHOR_OVERUSE"])
+
+    def test_signature_action_across_window_blocks(self) -> None:
+        chapters = [(i, "他用拇指慢慢摩挲旧铜钱的边缘。") for i in range(1, ANCHOR_MAX_CHAPTER_HITS + 2)]
+        hits = self.check(chapters, candidate_chapter=chapters[-1][0], characters=self.chars)
+        self.assertEqual([h.rule_id for h in hits], ["QR_ANCHOR_OVERUSE"])
+
+    def test_candidate_must_be_given(self) -> None:
+        with self.assertRaises(ValueError):
+            self.check([(1, "x")], candidate_chapter=2, characters=self.chars)
+
+    def test_overused_phrases_for_prompt(self) -> None:
+        recent = ["他点了点头。"] * 4 + ["他叹了口气。"]
+        self.assertEqual(self.overused(recent), ["点了点头"])

@@ -724,7 +724,103 @@ def run_l1_checks(
     return hits
 
 
+# Card E: stock actions that piled up in the 30-chapter trial ("点了点头" 15x, "没说话" 14x,
+# "看了很久" 12x). Counted per chapter across a sliding window and inside the candidate.
+STOCK_PHRASES: Tuple[str, ...] = (
+    "点了点头", "没说话", "没有说话", "看了很久", "看了他一眼", "看了她一眼", "深吸一口气",
+    "吸了一口气", "沉默了几秒", "沉默片刻", "嘴角微微上扬", "眯起眼", "愣了一下", "顿了顿",
+    "皱了皱眉", "叹了口气", "攥紧了拳头", "心里一沉", "倒吸一口凉气", "瞳孔一缩",
+)
+STOCK_WINDOW: int = 10
+STOCK_MAX_WINDOW_CHAPTERS: int = 4  # a phrase may appear in at most this many of the last 10 chapters
+STOCK_MAX_IN_CHAPTER: int = 2  # and at most this many times inside one chapter
+CANDIDATE_ANCHOR_MIN_FRAG_LEN: int = 6
+
+
+def overused_stock_phrases(recent_texts: Sequence[str]) -> List[str]:
+    """Stock phrases already at the window limit in the given recent chapters (oldest -> newest)."""
+    window = list(recent_texts)[-(STOCK_WINDOW - 1):]
+    return [p for p in STOCK_PHRASES if sum(1 for t in window if p in t) >= STOCK_MAX_WINDOW_CHAPTERS]
+
+
+def check_candidate_repetition(
+    chapters: Sequence[Tuple[int, str]],
+    *,
+    candidate_chapter: int,
+    characters: Mapping[str, CharacterAnchor],
+) -> List[RuleHit]:
+    """Cross-chapter repetition that the candidate chapter itself adds to (runs with or without a blueprint).
+
+    Only hits involving ``candidate_chapter`` are reported, so a locked earlier chapter can never
+    block every later one.
+    - ``QR_STOCK_PHRASE``: a stock action appears more than ``STOCK_MAX_IN_CHAPTER`` times in the
+      candidate, or in more than ``STOCK_MAX_WINDOW_CHAPTERS`` of the last ``STOCK_WINDOW`` chapters.
+    - ``QR_ANCHOR_OVERUSE``: a character's signature action (fragment >= 6 chars) appears more than
+      once in the candidate, or in more than ``ANCHOR_MAX_CHAPTER_HITS`` of the last ``ANCHOR_WINDOW``.
+    """
+    sorted_chapters = _validate_and_sort_chapters(chapters)
+    by_ch = dict(sorted_chapters)
+    if candidate_chapter not in by_ch:
+        raise ValueError(f"candidate_chapter {candidate_chapter} is not among the given chapters")
+    text = by_ch[candidate_chapter]
+    hits: List[RuleHit] = []
+
+    def _window(size: int) -> List[Tuple[int, str]]:
+        return [(c, t) for c, t in sorted_chapters if candidate_chapter - size < c <= candidate_chapter]
+
+    stock_win = _window(STOCK_WINDOW)
+    for phrase in STOCK_PHRASES:
+        n_in = text.count(phrase)
+        if not n_in:
+            continue
+        chs = [c for c, t in stock_win if phrase in t]
+        if n_in > STOCK_MAX_IN_CHAPTER or len(chs) > STOCK_MAX_WINDOW_CHAPTERS:
+            hits.append(
+                RuleHit(
+                    rule_id="QR_STOCK_PHRASE",
+                    severity="CRITICAL",
+                    chapters=chs,
+                    evidence=(
+                        f"套路动作「{phrase}」本章用了 {n_in} 次，最近 {STOCK_WINDOW} 章里有 {len(chs)} 章在用 {chs}"
+                        f"（上限：一章 {STOCK_MAX_IN_CHAPTER} 次，{STOCK_WINDOW} 章里 {STOCK_MAX_WINDOW_CHAPTERS} 章）；"
+                        "换成这一刻人物独有的具体动作或直接删掉"
+                    ),
+                    value={"phrase": phrase, "in_chapter": n_in, "window_chapters": chs},
+                )
+            )
+
+    anchor_win = _window(ANCHOR_WINDOW)
+    for cid, char in characters.items():
+        for trigger, desc in char.behavioral_anchors.items():
+            if not isinstance(desc, str):
+                continue
+            for raw in _ANCHOR_SPLIT_RE.split(desc):
+                frag = raw.strip()
+                if len(frag) < CANDIDATE_ANCHOR_MIN_FRAG_LEN or frag not in text:
+                    continue
+                n_in = text.count(frag)
+                chs = [c for c, t in anchor_win if frag in t]
+                if n_in > 1 or len(chs) > ANCHOR_MAX_CHAPTER_HITS:
+                    hits.append(
+                        RuleHit(
+                            rule_id="QR_ANCHOR_OVERUSE",
+                            severity="CRITICAL",
+                            chapters=chs,
+                            evidence=(
+                                f"{char.name}的招牌动作({trigger})「{frag}」本章用了 {n_in} 次，"
+                                f"最近 {ANCHOR_WINDOW} 章里有 {len(chs)} 章 {chs}（上限：一章 1 次，"
+                                f"{ANCHOR_WINDOW} 章里 {ANCHOR_MAX_CHAPTER_HITS} 章）；本章换一种表现，不要照抄设定原句"
+                            ),
+                            value={"character_id": cid, "fragment": frag, "in_chapter": n_in, "window_chapters": chs},
+                        )
+                    )
+    return hits
+
+
 __all__ = [
+    "STOCK_PHRASES",
+    "check_candidate_repetition",
+    "overused_stock_phrases",
     "ANCHOR_MAX_CHAPTER_HITS",
     "ANCHOR_MIN_FRAG_LEN",
     "ANCHOR_WINDOW",

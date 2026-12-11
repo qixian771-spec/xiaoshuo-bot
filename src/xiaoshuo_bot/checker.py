@@ -833,7 +833,8 @@ class AITicChecker:
                         context_snippet=text[-60:].replace("\n", "⏎"),
                         fix_hint=(
                             f"当前正文字数（{non_ws_chars}）低于容差硬下限（{len_tolerance_floor}，章纲下限 {scene.min_chars} 的 85%），"
-                            "请充分展开物理动作与对话细节（严禁注水议论）"
+                            "请把本章已有的情节写细：展开已有的动作、对话和现场细节（严禁注水议论）；"
+                            "补字数严禁新增章纲以外的人物、道具、证据或事件"
                         ),
                     )
                 )
