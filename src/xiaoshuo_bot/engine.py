@@ -1207,16 +1207,11 @@ class NovelGenerationEngine:
                 self.memory = MemoryPyramid.load(mem_path)
             except MemoryMigrationError:
                 raw_mem = json.loads(mem_path.read_text(encoding="utf-8"))
-                chapter_day_map: Dict[int, int] = {}
-                running_day = 1
                 day_chapters = sorted(
                     {c for c in self.state.completed_chapters if 1 <= c <= predecessor_chapter}
                     | {s.chapter for s in self.project.scenes if 1 <= s.chapter <= predecessor_chapter}
                 )
-                for ch_no in day_chapters:
-                    sc = scene_map.get(ch_no)
-                    running_day += int(sc.calendar_days_elapsed) if sc is not None else 1
-                    chapter_day_map[ch_no] = running_day
+                chapter_day_map = self._chapter_day_map(day_chapters, scene_map, snapshots_dir)
                 self.memory = migrate_legacy_memory(raw_mem, chapter_day_map)
             return
 
@@ -1226,10 +1221,11 @@ class NovelGenerationEngine:
         for eid, ename in names_map.items():
             etype = "character" if eid in self.project.characters else "asset"
             rebuilt.register_entity_name(eid, ename, etype)
-        running_day = 1
-        for ch_no in sorted(c for c in self.state.completed_chapters if 1 <= c <= predecessor_chapter):
+        rebuild_chapters = sorted(c for c in self.state.completed_chapters if 1 <= c <= predecessor_chapter)
+        day_map = self._chapter_day_map(rebuild_chapters, scene_map, snapshots_dir)
+        for ch_no in rebuild_chapters:
             sc = scene_map.get(ch_no)
-            running_day += int(sc.calendar_days_elapsed) if sc is not None else 1
+            running_day = day_map[ch_no]
             ch_file = resolve_chapter_path(chapters_dir, ch_no)
             if ch_file is not None and ch_file.is_file():
                 body = ch_file.read_text(encoding="utf-8").rstrip()
@@ -1267,8 +1263,12 @@ class NovelGenerationEngine:
             # snapshot needs an explicit `facts-backfill` run (load raises with that hint).
             self.fact_ledger, chapter_facts = load_fact_snapshot(snapshots_dir, scene.chapter)
 
-        state_diff = self.state.advance_after_chapter(scene, existing_text)
-        # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
+        state_diff = self.state.advance_after_chapter(
+            scene,
+            existing_text,
+            story_day=self._story_day(self.fact_ledger if chapter_facts is not None else None),
+        )
+        # virtual_day 采用 advance_after_chapter 推进后的天数（有事实账本时即正文故事时钟）
         self.memory.record_chapter(
             scene.chapter,
             existing_text,
@@ -1278,6 +1278,44 @@ class NovelGenerationEngine:
             entity_names=self._entity_names_map(),
         )
         return state_diff
+
+    def _chapter_day_map(
+        self,
+        chapters: Sequence[int],
+        scene_map: Mapping[int, SceneOutline],
+        snapshots_dir: Path,
+    ) -> Dict[int, int]:
+        """Story day reached at the end of each chapter, for rebuilding memory day labels.
+
+        With the fact gate on, the day comes from each chapter's story-fact snapshot (the prose
+        clock). Without it, the outline's ``calendar_days_elapsed`` is summed; a chapter with no
+        outline scene is an error rather than a guessed day.
+        """
+        out: Dict[int, int] = {}
+        running_day = 1
+        for ch_no in sorted(chapters):
+            if self.fact_extractor is not None:
+                ledger, _ = load_fact_snapshot(snapshots_dir, ch_no)
+                if ledger.clock is not None:
+                    running_day = ledger.clock.day
+            else:
+                sc = scene_map.get(ch_no)
+                if sc is None:
+                    raise ValueError(
+                        f"Cannot rebuild memory day labels: chapter {ch_no} has no outline scene."
+                    )
+                running_day += int(sc.calendar_days_elapsed)
+            out[ch_no] = running_day
+        return out
+
+    def _story_day(self, ledger: Optional[StoryFactLedger]) -> Optional[int]:
+        """Calendar day for the state after a chapter: the prose clock when the fact ledger is on.
+
+        A book whose prose has not pinned a clock yet (only flashbacks so far) keeps its day.
+        """
+        if ledger is None:
+            return None
+        return ledger.clock.day if ledger.clock is not None else self.state.virtual_day
 
     def _extract_chapter_facts(
         self, scene: SceneOutline, text: str, *, attempt: int
@@ -1291,6 +1329,7 @@ class NovelGenerationEngine:
             known_characters=[c.name for c in self.project.characters.values()],
             known_items=[a.name for a in self.project.assets.values()],
             attempt=attempt,
+            planned_events=[str(e) for e in scene.events],
         )
 
     def _evaluate_ledger_and_continuity_gates(
@@ -2314,8 +2353,9 @@ class NovelGenerationEngine:
                             "detail": "四维审校评分中",
                         },
                     )
-                    # Critic / polish / author-note are post-gate enhancements: an upstream LLM error
-                    # or malformed critic output must degrade gracefully, never discard a gated chapter.
+                    # Critic / polish / author-note model errors stop the chapter like a writer error
+                    # (card F: no silent fallback). The incident is recorded first; the chapter is
+                    # not locked, and a rerun starts it again. Quality rejections still keep the draft.
                     try:
                         critic_eval = self.critic_polisher.evaluate_chapter(
                             candidate_text,
@@ -2327,15 +2367,15 @@ class NovelGenerationEngine:
                             chapter=scene.chapter,
                         )
                     except (LLMError, CriticResponseParseError) as exc:
-                        critic_eval = None
                         self._record_degradation(
                             scene,
                             attempt,
                             stage="CRITIC_FAILED",
                             exc=exc,
-                            action_taken="Critic evaluation failed -> keeping gated text without critic score/polish",
+                            action_taken="Critic evaluation failed -> chapter stopped, not locked",
                             incidents_jsonl=incidents_jsonl,
                         )
+                        raise
                 if self.critic_polisher is not None and critic_eval is not None:
                     pre_polish_eval = critic_eval
                     _write_json_atomic(
@@ -2396,15 +2436,15 @@ class NovelGenerationEngine:
                                 incidents_jsonl=incidents_jsonl,
                             )
                         except (LLMError, CriticResponseParseError) as exc:
-                            polish_res = None
                             self._record_degradation(
                                 scene,
                                 attempt,
                                 stage="POLISH_FAILED",
                                 exc=exc,
-                                action_taken="Surgical polish failed -> keeping unpolished gated text",
+                                action_taken="Surgical polish failed -> chapter stopped, not locked",
                                 incidents_jsonl=incidents_jsonl,
                             )
+                            raise
 
                         polish_l1_hits: Optional[List[RuleHit]] = None
                         if polish_res is not None:
@@ -2491,15 +2531,15 @@ class NovelGenerationEngine:
                                     chapter=scene.chapter,
                                 )
                             except (LLMError, CriticResponseParseError) as exc:
-                                post_polish_eval = None
                                 self._record_degradation(
                                     scene,
                                     attempt,
                                     stage="POST_POLISH_CRITIC_FAILED",
                                     exc=exc,
-                                    action_taken="Post-polish critic re-eval failed -> keeping gated polished text",
+                                    action_taken="Post-polish critic re-eval failed -> chapter stopped, not locked",
                                     incidents_jsonl=incidents_jsonl,
                                 )
+                                raise
 
                             if post_polish_eval is not None:
                                 _write_json_atomic(
@@ -2654,16 +2694,27 @@ class NovelGenerationEngine:
                                 project_meta=self.project.meta,
                                 chapter=scene.chapter,
                             )
-                        except (LLMError, CriticResponseParseError, AuthorNoteViolationError) as exc:
+                        except AuthorNoteViolationError as exc:
+                            # A rejected note is a quality call: the chapter goes out without one.
                             author_note = ""
+                            self._record_degradation(
+                                scene,
+                                attempt,
+                                stage="AUTHOR_NOTE_REJECTED",
+                                exc=exc,
+                                action_taken="Author note broke its rules -> empty author_note",
+                                incidents_jsonl=incidents_jsonl,
+                            )
+                        except (LLMError, CriticResponseParseError) as exc:
                             self._record_degradation(
                                 scene,
                                 attempt,
                                 stage="AUTHOR_NOTE_FAILED",
                                 exc=exc,
-                                action_taken="Author note generation failed -> empty author_note",
+                                action_taken="Author note generation failed -> chapter stopped, not locked",
                                 incidents_jsonl=incidents_jsonl,
                             )
+                            raise
 
                     self._emit(
                         on_progress,
@@ -2761,8 +2812,13 @@ class NovelGenerationEngine:
                         archive_stamp=run_stamp,
                     )
 
-                    state_diff = self.state.advance_after_chapter(scene, candidate_text)
-                    # virtual_day 采用 advance_after_chapter 推进后的天数（与 state.virtual_day 一致）
+                    next_fact_ledger = (
+                        self.fact_ledger.apply(chapter_facts) if chapter_facts is not None else None
+                    )
+                    state_diff = self.state.advance_after_chapter(
+                        scene, candidate_text, story_day=self._story_day(next_fact_ledger)
+                    )
+                    # virtual_day 采用 advance_after_chapter 推进后的天数（有事实账本时即正文故事时钟）
                     self.memory.record_chapter(
                         scene.chapter,
                         candidate_text,
@@ -2771,8 +2827,8 @@ class NovelGenerationEngine:
                         scene=scene,
                         entity_names=self._entity_names_map(),
                     )
-                    if chapter_facts is not None:
-                        self.fact_ledger = self.fact_ledger.apply(chapter_facts)
+                    if next_fact_ledger is not None:
+                        self.fact_ledger = next_fact_ledger
                         facts_path = fact_snapshot_path(snapshots_dir, scene.chapter)
                         if facts_path.exists():
                             _archive_file(facts_path, self.output_dir, run_stamp)

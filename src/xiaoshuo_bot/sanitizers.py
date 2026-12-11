@@ -328,7 +328,7 @@ TEXT_HYGIENE_PATTERNS: Tuple[Tuple[str, str, str], ...] = (
     (
         "HYG_META_WORD",
         r"金手指|主角|反派|爽点|套路|工具人",
-        "正文中严禁出现网文策划元词汇（金手指/主角/反派/爽点/套路/工具人），请改写为故事内自然表述",
+        "旁白中严禁出现网文策划元词汇（金手指/主角/反派/爽点/套路/工具人），请改写为故事内自然表述（人物对白里说的不算）",
     ),
     (
         "HYG_ASCII_PUNCT",
@@ -370,6 +370,19 @@ def _find_unbalanced_quote_offset(text: str) -> int:
     return first_right if first_right != -1 else 0
 
 
+def _dialogue_spans(text: str) -> List[Tuple[int, int]]:
+    """Character ranges inside Chinese double quotes (“…”), i.e. what characters say."""
+    spans: List[Tuple[int, int]] = []
+    start = -1
+    for idx, ch in enumerate(text):
+        if ch == "\u201c" and start < 0:
+            start = idx
+        elif ch == "\u201d" and start >= 0:
+            spans.append((start, idx + 1))
+            start = -1
+    return spans
+
+
 def scan_text_hygiene(
     text: str,
     *,
@@ -395,7 +408,11 @@ def scan_text_hygiene(
         if rule_id == "HYG_BRACKET" and panel_policy == "allow_system_tag":
             effective_pattern = r"[\[\]]"
             effective_hint = "正文中禁止出现英文方括号（[ ]），受控系统提示请使用合法【...】标签"
+        spans = _dialogue_spans(text) if rule_id == "HYG_META_WORD" else []
         for m in re.finditer(effective_pattern, text):
+            # Meta words are a narration leak; a character may say "主角" or "套路" in dialogue.
+            if any(a <= m.start() < b for a, b in spans):
+                continue
             hits.append(
                 ComplianceViolation(
                     rule_id=rule_id,

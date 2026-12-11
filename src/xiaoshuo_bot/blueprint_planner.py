@@ -652,7 +652,11 @@ def collect_blueprint_scene_errors(
                     f"{ch_label}: unknown emotion_polarity {ep!r}; expected one of {EMOTION_POLARITIES}"
                 )
 
-        if "calendar_days_elapsed" in item and item["calendar_days_elapsed"] is not None:
+        if item.get("calendar_days_elapsed") is None:
+            errors.append(
+                f"{ch_label}: calendar_days_elapsed is required (integer >= 0: 0 = same day as the previous chapter)"
+            )
+        else:
             cde = item["calendar_days_elapsed"]
             if not _is_strict_int(cde) or int(cde) < 0:
                 errors.append(
@@ -1037,11 +1041,7 @@ def _normalize_scene_for_outline(
         "cliffhanger_hook": str(raw_scene["cliffhanger_hook"]).strip(),
         "segment_comment_cue": str(raw_scene.get("segment_comment_cue") or "").strip(),
         "volume": int(volume_index),
-        "calendar_days_elapsed": (
-            int(raw_scene["calendar_days_elapsed"])
-            if raw_scene.get("calendar_days_elapsed") is not None
-            else 1
-        ),
+        "calendar_days_elapsed": int(raw_scene["calendar_days_elapsed"]),
     }
 
     if raw_scene.get("locked") is True:

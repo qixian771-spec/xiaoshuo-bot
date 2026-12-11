@@ -280,6 +280,31 @@ _EXTEND_VOLUME_JSON_EXAMPLE: Dict[str, Any] = {
             "unit": "<单位，如 元>",
         }
     ],
+    "new_characters": [
+        {
+            "id": "<新人物英文小写id；没有新人物整个数组写 []>",
+            "name": "<姓名>",
+            "role": "<身份与在故事里的位置>",
+            "personality": "<性格>",
+            "speech_style": "<说话方式>",
+        }
+    ],
+    "new_assets": [
+        {
+            "id": "<新物件英文小写id；没有新物件整个数组写 []>",
+            "name": "<物件名>",
+            "location": "<现在在哪>",
+            "holder": "<持有人的人物id，或单位名称>",
+            "condition": "<状态>",
+            "physical_details": "<外观细节>",
+        }
+    ],
+    "scenes": _SCENES_BATCH_JSON_EXAMPLE["scenes"],
+}
+
+_EXTEND_LATER_BATCH_JSON_EXAMPLE: Dict[str, Any] = {
+    "new_characters": _EXTEND_VOLUME_JSON_EXAMPLE["new_characters"],
+    "new_assets": _EXTEND_VOLUME_JSON_EXAMPLE["new_assets"],
     "scenes": _SCENES_BATCH_JSON_EXAMPLE["scenes"],
 }
 
@@ -1420,6 +1445,84 @@ def _project_to_bible_view(project: NovelProject) -> Dict[str, Any]:
             for sp in project.style_profiles.values()
         ],
     }
+
+
+_NEW_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
+_NEW_CHARACTER_FIELDS = ("id", "name", "role", "personality", "speech_style")
+_NEW_ASSET_FIELDS = ("id", "name", "location", "holder", "condition", "physical_details")
+
+
+def _collect_new_entities(
+    payload: Mapping[str, Any],
+    bible: Mapping[str, Any],
+    ctx: str,
+) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate the characters/items an extension batch registers before using them.
+
+    Card E: later volumes need new people and objects (the 30-chapter trial had four new
+    characters living only in event text). A batch may add them in ``new_characters`` /
+    ``new_assets``; each needs a fresh lowercase id, a name not already used and every field.
+    An asset holder may be a character id or an organisation's name.
+    """
+    errors: List[str] = []
+    taken_ids = {str(c.get("id")) for c in bible.get("characters") or []} | {
+        str(a.get("id")) for a in bible.get("assets") or []
+    }
+    taken_char_names = {str(c.get("name")) for c in bible.get("characters") or []}
+    taken_asset_names = {str(a.get("name")) for a in bible.get("assets") or []}
+    out: Dict[str, List[Dict[str, Any]]] = {"new_characters": [], "new_assets": []}
+    for key, fields, taken_names in (
+        ("new_characters", _NEW_CHARACTER_FIELDS, taken_char_names),
+        ("new_assets", _NEW_ASSET_FIELDS, taken_asset_names),
+    ):
+        raw = payload.get(key, [])
+        if not isinstance(raw, list):
+            errors.append(f"{ctx}: {key} must be a list")
+            continue
+        for i, item in enumerate(raw):
+            label = f"{ctx}: {key}[{i}]"
+            if not isinstance(item, Mapping):
+                errors.append(f"{label} must be an object")
+                continue
+            missing = [f for f in fields if not _nonempty_str(item.get(f))]
+            if missing:
+                errors.append(f"{label} missing non-empty {missing}")
+                continue
+            eid = str(item["id"]).strip()
+            name = str(item["name"]).strip()
+            if not _NEW_ENTITY_ID_RE.match(eid):
+                errors.append(f"{label}: id {eid!r} must be lowercase letters/digits/underscore, starting with a letter")
+                continue
+            if eid in taken_ids:
+                errors.append(f"{label}: id {eid!r} already exists; new entries need a new id")
+                continue
+            if name in taken_names:
+                errors.append(f"{label}: name {name!r} already exists; use the existing id instead")
+                continue
+            taken_ids.add(eid)
+            taken_names.add(name)
+            entry = {f: str(item[f]).strip() for f in fields}
+            if key == "new_characters":
+                entry["initial_status"] = "alive"
+            out[key].append(entry)
+    return errors, out["new_characters"], out["new_assets"]
+
+
+def _format_added_entities(chars: Sequence[Mapping[str, Any]], assets: Sequence[Mapping[str, Any]]) -> str:
+    lines = []
+    if chars:
+        lines.append("前几批新登记的人物 id（可直接用）: " + "、".join(f"{c['id']}({c['name']})" for c in chars))
+    if assets:
+        lines.append("前几批新登记的物件 id（可直接用）: " + "、".join(f"{a['id']}({a['name']})" for a in assets))
+    return "".join(f"{ln}\n" for ln in lines)
+
+
+def _append_yaml_list(path: Path, key: str, entries: Sequence[Mapping[str, Any]]) -> str:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    items = list(raw.get(key) or [])
+    items.extend(dict(e) for e in entries)
+    raw[key] = items
+    return _dump_yaml(raw)
 
 
 def _project_valid_ids_block(project: NovelProject) -> str:
@@ -3029,6 +3132,13 @@ class AutoNovelPlanner:
             "② 本批内新开（action='open'）的期待感，如果 due_chapter <= 本批末章，也必须在本批对应 due_chapter 或更早章节配对写出相同 id 的 action='fulfill' 及 evidence_keywords（若想留到下一批再回收，请把 due_chapter 设为 > 本批末章）！\n"
             "【场景防僵化红线】：同一 location_id（含与前批衔接）绝对不可连续超过 2 章，否则触发 STATE_STALE_LOCATION 门禁，请合理切换子空间或新场景。\n"
         )
+        _new_entities_rules = (
+            "【新人物/新物件】剧情需要新的人物或关键物件时，先在同一个 JSON 对象的 new_characters / new_assets 数组里登记，"
+            "再在 scenes 里用它的 id；不要让有名有姓、会行动的人只出现在 events 文字里。"
+            "new_characters 每项写 {id, name, role, personality, speech_style}，new_assets 每项写 {id, name, location, holder, condition, physical_details}；"
+            "id 用英文小写字母/数字/下划线，不能和已有 id 重复，名字不能和已有人物/物件重复。没有新登记就写 []。"
+            "物件持有人（holder）写人物 id；东西在单位或机构手里（如纪检、档案室、银行）就直接写单位名称。\n"
+        )
         first_batch_sys = (
             "你是番茄长篇滚动续纲策划师。请严格输出单个 JSON 对象（严禁 Markdown 以外多余文字）：\n"
             "- map_name: 本批次主地图名称\n"
@@ -3036,18 +3146,20 @@ class AutoNovelPlanner:
             "- soft_identity_reboot: 身份软重启/新马甲切入说明（换地图时必须非空）\n"
             "- volume_cap_locks: 数组（包含本卷更高阶数值上限锁：{ledger_key, volume, max_value, unit}）\n"
             "- scenes: 数组（仅输出本批章号范围的连续章节大纲，符合 SceneOutline 结构，"
-            "所有角色/器物/文风 id 必须来自项目既有 id，public_title 严禁带 '第X章' 前缀，连续纯压抑<=2章）\n\n"
+            "所有角色/器物/文风 id 必须来自项目既有 id 或本批 new_characters/new_assets 新登记的 id，public_title 严禁带 '第X章' 前缀，连续纯压抑<=2章）\n\n"
             f"{_mutation_rules_block}"
+            f"{_new_entities_rules}"
             f"JSON 模板示例（所有尖括号为占位说明）：\n"
             f"{json.dumps(_EXTEND_VOLUME_JSON_EXAMPLE, ensure_ascii=False, indent=2)}"
         )
         later_batch_sys = (
             "你是番茄长篇滚动续纲策划师。本阶段仅生成后续批次的连续章纲，请严格输出单个 JSON 对象：\n"
             "- scenes: 数组（仅输出本批章号范围的连续章节大纲，承接已锁定的本卷地图与前序章节，"
-            "所有角色/器物/文风 id 必须来自项目既有 id，public_title 严禁带 '第X章' 前缀，连续纯压抑<=2章）\n\n"
+            "所有角色/器物/文风 id 必须来自项目既有 id 或本批 new_characters/new_assets 新登记的 id，public_title 严禁带 '第X章' 前缀，连续纯压抑<=2章）\n\n"
             f"{_mutation_rules_block}"
+            f"{_new_entities_rules}"
             f"JSON 模板示例（所有尖括号为占位说明）：\n"
-            f"{json.dumps(_SCENES_BATCH_JSON_EXAMPLE, ensure_ascii=False, indent=2)}"
+            f"{json.dumps(_EXTEND_LATER_BATCH_JSON_EXAMPLE, ensure_ascii=False, indent=2)}"
         )
 
         new_map_name = ""
@@ -3055,6 +3167,8 @@ class AutoNovelPlanner:
         soft_reboot = ""
         new_locks: List[VolumeCapLock] = []
         normalized_new_scenes: List[Dict[str, Any]] = []
+        added_characters: List[Dict[str, Any]] = []
+        added_assets: List[Dict[str, Any]] = []
         max_attempts_used = 1
 
         existing_ordered = sorted(project.scenes, key=lambda sc: sc.chapter)
@@ -3146,7 +3260,8 @@ class AutoNovelPlanner:
                     f"项目: {project.meta.project_id}《{project.meta.title}》（genre_id={project.meta.genre_id}）\n"
                     f"续写范围: 第 {b_start} 章 ～ 第 {b_end} 章（本批共 {b_count} 章，总范围 第 {start_chapter}～{end_chapter} 章，target_volume={target_vol}）\n"
                     f"{valid_ids_block}\n"
-                    f"最新世界状态: current_chapter={snap_ch}, balances={effective_snapshot.numeric_balances if effective_snapshot else {}}, "
+                    + _format_added_entities(added_characters, added_assets)
+                    + f"最新世界状态: current_chapter={snap_ch}, balances={effective_snapshot.numeric_balances if effective_snapshot else {}}, "
                     f"deceased_characters={deceased_ids}, forbidden_titles={effective_snapshot.get_all_forbidden_titles() if effective_snapshot else []}\n"
                     f"前序紧邻章节末尾连续纯压抑章数: {trailing_suppress}（衔接本批后连续纯压抑严禁超过 2 章）\n"
                     f"前序紧邻章节末尾场景 location_id: {trailing_loc[0] or '无'}（已连续 {trailing_loc[1]} 章；衔接后同一 location_id 严禁连续超过 2 章，否则触发 STATE_STALE_LOCATION 门禁）\n"
@@ -3213,10 +3328,24 @@ class AutoNovelPlanner:
                     )
                     batch_errors.extend(meta_errs)
 
+                entity_errs, cand_chars, cand_assets = _collect_new_entities(
+                    payload, bible_view, f"extend_volume[{batch_idx}/{total_batches}]"
+                )
+                batch_errors.extend(entity_errs)
+                batch_bible = {
+                    **bible_view,
+                    "characters": [
+                        *bible_view["characters"],
+                        *({"id": c["id"], "name": c["name"], "role": c["role"]} for c in cand_chars),
+                    ],
+                    "assets": [*bible_view["assets"], *({"id": a["id"], "name": a["name"]} for a in cand_assets)],
+                }
+                batch_names = {**char_id_to_name, **{c["id"]: c["name"] for c in cand_chars}}
+
                 raw_scenes = payload.get("scenes")
                 scene_errs = _collect_scene_batch_errors(
                     raw_scenes,
-                    bible_view,
+                    batch_bible,
                     (b_start, b_end),
                     recipe=recipe,
                     prior_trailing_suppress=trailing_suppress,
@@ -3236,7 +3365,7 @@ class AutoNovelPlanner:
                     ]
                     batch_errors.extend(
                         check_outline_scenes_against_ledger(
-                            planned, fact_ledger, char_id_to_name, report_range=(b_start, b_end)
+                            planned, fact_ledger, batch_names, report_range=(b_start, b_end)
                         )
                     )
 
@@ -3254,7 +3383,11 @@ class AutoNovelPlanner:
                     last_error = ProjectValidationError(feedback)
                     continue
 
-                # Batch passed full validation; normalize scenes sorted by chapter
+                # Batch passed full validation; new entries become part of the bible for later batches
+                bible_view = batch_bible
+                char_id_to_name = batch_names
+                added_characters.extend(cand_chars)
+                added_assets.extend(cand_assets)
                 if is_first_batch:
                     new_map_name = cand_map_name
                     new_loc_id = cand_loc_id
@@ -3322,6 +3455,18 @@ class AutoNovelPlanner:
                         "scenes": normalized_new_scenes,
                     }
                 vol_path.write_text(_dump_yaml(vol_raw), encoding="utf-8", newline="\n")
+                if added_characters:
+                    (staging / "characters.yaml").write_text(
+                        _append_yaml_list(staging / "characters.yaml", "characters", added_characters),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                if added_assets:
+                    (staging / "assets.yaml").write_text(
+                        _append_yaml_list(staging / "assets.yaml", "assets", added_assets),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
                 load_project(staging)
         except (ProjectValidationError, ValueError, KeyError, TypeError) as exc:
             raise PlanningValidationError(
@@ -3355,6 +3500,20 @@ class AutoNovelPlanner:
                 "scenes": normalized_new_scenes,
             }
         _write_text_archived(target_vol_path, _dump_yaml(vol_raw), root, stamp)
+        if added_characters:
+            _write_text_archived(
+                root / "characters.yaml",
+                _append_yaml_list(root / "characters.yaml", "characters", added_characters),
+                root,
+                stamp,
+            )
+        if added_assets:
+            _write_text_archived(
+                root / "assets.yaml",
+                _append_yaml_list(root / "assets.yaml", "assets", added_assets),
+                root,
+                stamp,
+            )
 
         final_project = load_project(root)
         return VolumeExtensionResult(

@@ -1152,6 +1152,93 @@ class TestStagedExtendAndFinalePlanner(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_extend_registers_new_characters_and_assets_held_by_an_institution(self) -> None:
+        # Card E, 30-chapter trial: new people lived only in event text, and an item handed to
+        # an institution could not be written. Batches may now register both.
+        new_char = {
+            "id": "auditor_qian",
+            "name": "钱国栋",
+            "role": "集团审计总监",
+            "personality": "冷静、只认原件",
+            "speech_style": "一句一个问题",
+        }
+        new_asset = {
+            "id": "audit_letter",
+            "name": "审计调档函",
+            "location": "集团审计部",
+            "holder": "集团审计部",
+            "condition": "盖了骑缝章",
+            "physical_details": "A4 两页，右上角编号",
+        }
+
+        class _NewEntityLLM(LLMProvider):
+            def __init__(self, taken_name: str) -> None:
+                self.requests: List[LLMRequest] = []
+                self.taken_name = taken_name
+
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                self.requests.append(request)
+                meta = dict(request.metadata or {})
+                s_ch, e_ch = int(meta["start_chapter"]), int(meta["end_chapter"])
+                vol = int(meta["target_volume"])
+                batch_idx = int(meta["batch_index"])
+                attempt = int(meta["attempt"])
+                scenes = [
+                    TestStagedExtendAndFinalePlanner._make_scene(
+                        ch,
+                        volume=vol,
+                        polarity="burst" if ch % 2 == 1 else "neutral",
+                        active_characters=["mc", "auditor_qian"],
+                        active_assets=["audit_letter"],
+                    )
+                    for ch in range(s_ch, e_ch + 1)
+                ]
+                for scene in scenes:
+                    scene["location_id"] = f"exchange_room_{scene['chapter']}"
+                scenes[0]["post_scene_asset_mutations"] = [
+                    {"asset_id": "audit_letter", "holder": "市纪委", "note": "移交"}
+                ]
+                payload: Dict[str, Any] = {"scenes": scenes}
+                if batch_idx == 1:
+                    dup = {**new_char, "id": "rival_copy", "name": self.taken_name}
+                    payload.update(
+                        {
+                            "map_name": "京州国际金融交易所",
+                            "location_id": "jingzhou_exchange",
+                            "soft_identity_reboot": "以独立清算顾问身份空降京州总行",
+                            "volume_cap_locks": [
+                                {"ledger_key": "cash", "volume": vol, "max_value": 5_000_000_000.0, "unit": "元"}
+                            ],
+                            # Attempt 1 also re-registers an existing name: rejected, then fixed.
+                            "new_characters": [new_char, dup] if attempt == 1 else [new_char],
+                            "new_assets": [new_asset],
+                        }
+                    )
+                return LLMResponse(
+                    request_id=request.request_id,
+                    content=json.dumps(payload, ensure_ascii=False),
+                    model="fake-planner",
+                    provider="fake",
+                )
+
+        tmp = Path(tempfile.mkdtemp(prefix="xsb_ext_new_entities_"))
+        try:
+            proj_dir = self._create_vol1_project(tmp / "book", num_chapters=60)
+            taken = load_project(proj_dir).characters["mc"].name
+            llm = _NewEntityLLM(taken)
+            res = AutoNovelPlanner(llm, max_consecutive_same_location=2).extend_volume(proj_dir, batch_size=15)
+            self.assertEqual(res.end_chapter, 75)
+            self.assertIn(f"name {taken!r} already exists", llm.requests[1].user_prompt)
+            # Batch 2 sees the new ids and may use them without registering again.
+            self.assertIn("auditor_qian(钱国栋)", llm.requests[-1].user_prompt)
+            reloaded = load_project(proj_dir)
+            self.assertEqual(reloaded.characters["auditor_qian"].name, "钱国栋")
+            self.assertEqual(reloaded.assets["audit_letter"].holder, "集团审计部")
+            ch61 = next(s for s in reloaded.scenes if s.chapter == 61)
+            self.assertEqual(ch61.post_scene_asset_mutations[0].holder, "市纪委")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_p1_6_extend_volume_staged_25_chapters_splits_3_batches_and_loads_cleanly(self) -> None:
         class _StagedExtendLLM(LLMProvider):
             def __init__(self) -> None:

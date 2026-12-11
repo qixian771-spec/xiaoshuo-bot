@@ -686,8 +686,16 @@ class WorldStateManager:
         chapter_text: str,
         *,
         is_flashback: bool = False,
+        story_day: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Validate all 5D invariants and advance world state atomically after a chapter completes."""
+        """Validate all 5D invariants and advance world state atomically after a chapter completes.
+
+        ``story_day`` is the day the prose's story clock reached (from the story-fact ledger).
+        When given, the virtual calendar follows the prose; the outline's
+        ``calendar_days_elapsed`` is only used for books without a fact ledger.
+        """
+        if story_day is not None and (isinstance(story_day, bool) or not isinstance(story_day, int) or story_day < 1):
+            raise ValueError(f"Chapter {scene.chapter}: story_day must be a positive int, got {story_day!r}")
         validated = self.validate_chapter(scene, chapter_text, is_flashback=is_flashback)
         ch_hash: str = validated["chapter_sha256"]
         plant_list: List[ForeshadowItem] = validated["plant_list"]
@@ -836,7 +844,10 @@ class WorldStateManager:
 
         # 8. Advance virtual calendar & recent locations
         old_day = self.virtual_day
-        self.virtual_day += int(scene.calendar_days_elapsed)
+        if story_day is not None:
+            self.virtual_day = story_day
+        else:
+            self.virtual_day += int(scene.calendar_days_elapsed)
         season_steps = ((self.virtual_day - 1) // 90) - ((old_day - 1) // 90)
         if season_steps > 0:
             cur_idx = SEASONS.index(self.virtual_season) if self.virtual_season in SEASONS else 2

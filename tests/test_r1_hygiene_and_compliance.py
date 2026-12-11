@@ -96,6 +96,12 @@ class TestR1ScanTextHygiene(unittest.TestCase):
                 self.assertEqual(hits[0].severity, "CRITICAL")
                 self.assertEqual(hits[0].matched_text, word)
 
+    def test_meta_words_in_dialogue_are_not_narration_leaks(self) -> None:
+        # Trial chapter 27: a character saying "主角" in dialogue was rejected.
+        self.assertEqual(scan_text_hygiene("他笑了笑：“你当自己是电影主角？”"), [])
+        hits = scan_text_hygiene("“走吧。”主角转身离开。")
+        self.assertEqual([h.rule_id for h in hits], ["HYG_META_WORD"])
+
     def test_ascii_punctuation_caught_while_exempting_time_plate_and_decimal(self) -> None:
         for ch in (",", ";", "?", "!", '"'):
             with self.subTest(char=ch):

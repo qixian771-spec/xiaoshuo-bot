@@ -38,6 +38,7 @@ def offline_chapter_facts(engine: NovelGenerationEngine, scene: SceneOutline, te
         characters.append(
             {
                 "name": ch.name,
+                "aliases": [],
                 "status": status,
                 "location": "",
                 "acted": status in ("free", "injured") and cid in scene.active_characters,
@@ -55,6 +56,18 @@ def offline_chapter_facts(engine: NovelGenerationEngine, scene: SceneOutline, te
         items.append(
             {"name": asset.name, "holder": holder, "transferred": True, "transfer_detail": f"按章纲由{giver}交到{holder}手里"}
         )
+    from xiaoshuo_bot.ledger_audit import _classify_ledger_key
+
+    owner_id = engine.project.meta.default_pov_character
+    owner = engine.project.characters[owner_id].name if owner_id in engine.project.characters else owner_id
+    money_events = []
+    for lm in scene.ledger_mutations:
+        if _classify_ledger_key(lm.ledger_key) != "cash" or not lm.delta:
+            continue
+        if lm.delta > 0:
+            money_events.append({"payer": "外部", "payee": owner, "amount": lm.delta, "reason": lm.reason})
+        else:
+            money_events.append({"payer": owner, "payee": "外部", "amount": -lm.delta, "reason": lm.reason})
     day = scene.chapter
     payload = {
         "start_clock": {"day": day, "time": ""},
@@ -63,12 +76,14 @@ def offline_chapter_facts(engine: NovelGenerationEngine, scene: SceneOutline, te
         "end_location": scene.location_id,
         "characters": characters,
         "items": items,
-        "money_events": [],
+        "money_events": money_events,
         "revealed_secrets": [],
         "addressed_hooks": [],
+        "closed_hooks": [],
         "open_hooks": [],
         "conflicts": [],
         "summary": (text.strip().replace("\n", " ")[:120] or scene.internal_title),
+        "missed_events": [],
     }
     facts = parse_chapter_facts_payload(payload, chapter=scene.chapter, context="offline-facts")
     facts.model = "offline-facts"

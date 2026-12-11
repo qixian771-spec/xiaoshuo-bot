@@ -21,7 +21,7 @@ from test_audit_engine_e1e2 import (  # noqa: E402
 )
 from xiaoshuo_bot.engine import NovelGenerationEngine, ProductionGateFailure  # noqa: E402
 from xiaoshuo_bot.llm.base import LLMRequest, LLMResponse  # noqa: E402
-from xiaoshuo_bot.models import AssetMutation, CharacterAnchor, CharacterMutation  # noqa: E402
+from xiaoshuo_bot.models import AssetMutation, CharacterAnchor, CharacterMutation, LedgerMutation  # noqa: E402
 from xiaoshuo_bot.story_facts import (  # noqa: E402
     FactExtractionError,
     FactExtractor,
@@ -46,7 +46,7 @@ def facts_payload(**overrides: Any) -> Dict[str, Any]:
         "is_flashback": False,
         "end_location": "老街",
         "characters": [
-            {"name": "陈屿", "status": "free", "location": "老街", "acted": True, "status_change": ""}
+            {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""}
         ],
         "items": [
             {"name": "玄铁令牌", "holder": "陈屿", "transferred": False, "transfer_detail": ""}
@@ -54,9 +54,11 @@ def facts_payload(**overrides: Any) -> Dict[str, Any]:
         "money_events": [],
         "revealed_secrets": [],
         "addressed_hooks": [],
+        "closed_hooks": [],
         "open_hooks": [{"key": "敲门人", "content": "门外有人敲门", "urgent": True}],
         "conflicts": [],
         "summary": "陈屿在老街摸到铜铃，推门走进雨里。",
+        "missed_events": [],
     }
     base.update(overrides)
     return base
@@ -76,7 +78,7 @@ class TestParseAndLedger(unittest.TestCase):
 
     def test_parse_rejects_bad_status_and_clock(self) -> None:
         bad_status = facts_payload(
-            characters=[{"name": "陈屿", "status": "arrested", "location": "", "acted": True, "status_change": ""}]
+            characters=[{"name": "陈屿", "aliases": [], "status": "arrested", "location": "", "acted": True, "status_change": ""}]
         )
         with self.assertRaises(FactExtractionError):
             parse_chapter_facts_payload(bad_status, chapter=1, context="t")
@@ -97,8 +99,8 @@ class TestParseAndLedger(unittest.TestCase):
         f1 = parse_chapter_facts_payload(
             facts_payload(
                 characters=[
-                    {"name": "陈屿", "status": "free", "location": "老街", "acted": True, "status_change": ""},
-                    {"name": "潘怀安", "status": "detained", "location": "警车", "acted": True, "status_change": "被铐上警车"},
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "潘怀安", "aliases": [], "status": "detained", "location": "警车", "acted": True, "status_change": "被铐上警车"},
                 ],
                 revealed_secrets=[{"key": "潘的身份", "content": "潘怀安是通缉犯", "first_time": True}],
             ),
@@ -187,8 +189,8 @@ class TestPlanAlignment(unittest.TestCase):
         facts = parse_chapter_facts_payload(
             facts_payload(
                 characters=[
-                    {"name": "陈屿", "status": "free", "location": "", "acted": True, "status_change": ""},
-                    {"name": "潘怀安", "status": "detained", "location": "", "acted": True, "status_change": ""},
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "", "acted": True, "status_change": ""},
+                    {"name": "潘怀安", "aliases": [], "status": "detained", "location": "", "acted": True, "status_change": ""},
                 ]
             ),
             chapter=1,
@@ -203,7 +205,7 @@ class TestPlanAlignment(unittest.TestCase):
         proj = _project(scenes=[scene])
         facts = parse_chapter_facts_payload(
             facts_payload(
-                characters=[{"name": "路人", "status": "free", "location": "", "acted": True, "status_change": ""}],
+                characters=[{"name": "路人", "aliases": [], "status": "free", "location": "", "acted": True, "status_change": ""}],
                 items=[{"name": "玄铁令牌", "holder": "路人", "transferred": True, "transfer_detail": "被抢"}],
             ),
             chapter=1,
@@ -217,7 +219,7 @@ class TestEngineFactGate(unittest.TestCase):
     def test_fact_gate_rejects_then_locks_with_ledger_snapshot(self) -> None:
         proj = _project(scenes=[_scene(1), _scene(2)], max_rewrite_retries=1)
         writer = _ScriptedProvider([_text(GOOD_TEXT)])
-        no_pov = [{"name": "路人", "status": "free", "location": "", "acted": True, "status_change": ""}]
+        no_pov = [{"name": "路人", "aliases": [], "status": "free", "location": "", "acted": True, "status_change": ""}]
         fact_provider = _ScriptedProvider([_facts_json(characters=no_pov), _facts_json()])
         with tempfile.TemporaryDirectory() as tmp:
             engine = NovelGenerationEngine(
@@ -240,7 +242,7 @@ class TestEngineFactGate(unittest.TestCase):
     def test_fact_gate_exhausted_leaves_no_chapter(self) -> None:
         proj = _project(scenes=[_scene(1)], max_rewrite_retries=1)
         writer = _ScriptedProvider([_text(GOOD_TEXT)])
-        no_pov = [{"name": "路人", "status": "free", "location": "", "acted": True, "status_change": ""}]
+        no_pov = [{"name": "路人", "aliases": [], "status": "free", "location": "", "acted": True, "status_change": ""}]
         fact_provider = _ScriptedProvider([_facts_json(characters=no_pov)])
         with tempfile.TemporaryDirectory() as tmp:
             engine = NovelGenerationEngine(
@@ -292,13 +294,193 @@ class TestEngineFactGate(unittest.TestCase):
                 engine3.run(target_chapters=[3])
 
 
+class TestMoneyAliasesHooks(unittest.TestCase):
+    """Cards E/F: findings from the 30-chapter cloud trial."""
+
+    def _money_facts(self, events: List[Dict[str, Any]]):
+        return parse_chapter_facts_payload(facts_payload(money_events=events), chapter=1, context="t")
+
+    def test_amount_must_be_a_number(self) -> None:
+        for bad in ("2.1万", "", "两万", -5, 0, True):
+            with self.assertRaises(FactExtractionError, msg=repr(bad)):
+                self._money_facts([{"payer": "银行", "payee": "陈屿", "amount": bad, "reason": "返现"}])
+        facts = self._money_facts([{"payer": "银行", "payee": "陈屿", "amount": "21000", "reason": "返现"}])
+        self.assertEqual(facts.money_events[0].amount, 21000.0)
+
+    def test_plan_cash_must_match_prose_net(self) -> None:
+        # Trial chapter 24: the outline said +50000, the prose only paid out 21000.
+        scene = _scene(1)
+        scene.ledger_mutations = [LedgerMutation(ledger_key="cash", delta=50000, reason="返现")]
+        proj = _project(scenes=[scene])
+        short = self._money_facts([{"payer": "银行", "payee": "陈屿", "amount": 21000, "reason": "返现一成"}])
+        violations = check_facts_against_plan(short, scene, proj)
+        self.assertEqual([v.rule_id for v in violations], ["FACT_PLAN_MONEY"])
+        self.assertIn("+50,000", violations[0].context_snippet)
+        self.assertIn("+21,000", violations[0].context_snippet)
+
+        exact = self._money_facts(
+            [
+                {"payer": "银行", "payee": "陈屿", "amount": 60000, "reason": "返现"},
+                {"payer": "陈屿", "payee": "房东", "amount": 10000, "reason": "房租"},
+            ]
+        )
+        self.assertEqual(check_facts_against_plan(exact, scene, proj), [])
+
+        # Money that the plan never booked is a mismatch too.
+        no_plan = _scene(1)
+        self.assertEqual(
+            [v.rule_id for v in check_facts_against_plan(short, no_plan, _project(scenes=[no_plan]))],
+            ["FACT_PLAN_MONEY"],
+        )
+        # Money between other people does not touch the protagonist's cash.
+        others = self._money_facts([{"payer": "房东", "payee": "路人", "amount": 500, "reason": "找零"}])
+        self.assertEqual(check_facts_against_plan(others, no_plan, _project(scenes=[no_plan])), [])
+
+    def test_alias_merges_two_names_into_one_person(self) -> None:
+        # Trial: 夹克男 (unnamed) and 马海涛 stayed two people in the ledger.
+        f1 = parse_chapter_facts_payload(
+            facts_payload(
+                characters=[
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "夹克男", "aliases": [], "status": "free", "location": "门口", "acted": True, "status_change": ""},
+                ],
+                items=[{"name": "玄铁令牌", "holder": "夹克男", "transferred": True, "transfer_detail": "陈屿被夹克男抢走"}],
+            ),
+            chapter=1,
+            context="t",
+        )
+        ledger = StoryFactLedger().apply(f1)
+        f2 = parse_chapter_facts_payload(
+            facts_payload(
+                start_clock={"day": 2, "time": "08:00"},
+                end_clock={"day": 2, "time": "09:00"},
+                characters=[
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "马海涛", "aliases": ["夹克男"], "status": "detained", "location": "派出所", "acted": True, "status_change": "被带走"},
+                ],
+                items=[{"name": "玄铁令牌", "holder": "马海涛", "transferred": False, "transfer_detail": ""}],
+                addressed_hooks=["敲门人"],
+                open_hooks=[],
+            ),
+            chapter=2,
+            context="t",
+        )
+        self.assertEqual(check_facts_against_ledger(f2, ledger), [])
+        ledger2 = ledger.apply(f2)
+        self.assertNotIn("夹克男", ledger2.characters)
+        self.assertEqual(ledger2.characters["马海涛"].status, "detained")
+        self.assertEqual(ledger2.items["玄铁令牌"]["holder"], "马海涛")
+        self.assertIn("马海涛（又称：夹克男）", ledger2.format_for_prompt())
+        # A later chapter that still says 夹克男 means the same detained person.
+        f3 = parse_chapter_facts_payload(
+            facts_payload(
+                start_clock={"day": 3, "time": "08:00"},
+                end_clock={"day": 3, "time": "09:00"},
+                characters=[
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "夹克男", "aliases": [], "status": "free", "location": "街口", "acted": True, "status_change": ""},
+                ],
+                items=[],
+                open_hooks=[],
+            ),
+            chapter=3,
+            context="t",
+        )
+        self.assertEqual([v.rule_id for v in check_facts_against_ledger(f3, ledger2)], ["FACT_CHAR_STATE"])
+        roundtrip = StoryFactLedger.from_dict(json.loads(json.dumps(ledger2.to_dict(), ensure_ascii=False)))
+        self.assertEqual(roundtrip.aliases, {"夹克男": "马海涛"})
+
+    def test_one_name_cannot_belong_to_two_people(self) -> None:
+        with self.assertRaises(FactExtractionError):
+            parse_chapter_facts_payload(
+                facts_payload(
+                    characters=[
+                        {"name": "陈屿", "aliases": ["夹克男"], "status": "free", "location": "", "acted": True, "status_change": ""},
+                        {"name": "马海涛", "aliases": ["夹克男"], "status": "free", "location": "", "acted": True, "status_change": ""},
+                    ]
+                ),
+                chapter=1,
+                context="t",
+            )
+
+    def test_closed_hooks_leave_the_ledger(self) -> None:
+        ledger = _ledger_after_ch1()
+        f2 = _ch2(
+            addressed_hooks=["敲门人"],
+            open_hooks=[{"key": "第三行一横", "content": "名单第三行被划掉的名字", "urgent": False}],
+        )
+        ledger2 = ledger.apply(f2)
+        f3 = parse_chapter_facts_payload(
+            facts_payload(
+                start_clock={"day": 2, "time": "08:00"},
+                end_clock={"day": 2, "time": "09:00"},
+                closed_hooks=[{"key": "第三行一横", "reason": "名字第2章已经揭晓"}],
+                open_hooks=[],
+            ),
+            chapter=3,
+            context="t",
+        )
+        self.assertNotIn("第三行一横", ledger2.apply(f3).open_hooks)
+
+    def test_extractor_retries_on_unknown_hook_key(self) -> None:
+        ledger = _ledger_after_ch1()
+        provider = _ScriptedProvider(
+            [
+                _facts_json(start_clock={"day": 1, "time": "20:00"}, end_clock={"day": 1, "time": "21:00"}, addressed_hooks=["敲门的人"], open_hooks=[]),
+                _facts_json(start_clock={"day": 1, "time": "20:00"}, end_clock={"day": 1, "time": "21:00"}, addressed_hooks=["敲门人"], open_hooks=[]),
+            ]
+        )
+        facts = FactExtractor(provider).extract(
+            chapter=2, chapter_text=GOOD_TEXT, ledger=ledger, known_characters=["陈屿"], known_items=[]
+        )
+        self.assertEqual(facts.addressed_hooks, ["敲门人"])
+        self.assertIn("敲门的人", provider.requests[1].user_prompt)
+        self.assertIn("只能填账本里列出的 key", provider.requests[1].user_prompt)
+
+    def test_outline_events_missing_from_prose_are_flagged(self) -> None:
+        # Trial: the outline said the bank handed over account records; the prose had the
+        # bank say "Monday". Nothing compared the two.
+        scene = _scene(1)
+        scene.events = ["银行提供开户资料", "陈屿把令牌收好"]
+        proj = _project(scenes=[scene])
+        provider = _ScriptedProvider(
+            [_facts_json(missed_events=["银行给了开户资料"]), _facts_json(missed_events=["银行提供开户资料"])]
+        )
+        facts = FactExtractor(provider).extract(
+            chapter=1,
+            chapter_text=GOOD_TEXT,
+            ledger=StoryFactLedger(),
+            known_characters=["陈屿"],
+            known_items=[],
+            planned_events=scene.events,
+        )
+        self.assertIn("银行提供开户资料", provider.requests[0].user_prompt)
+        self.assertIn("原样抄", provider.requests[1].user_prompt)
+        ids = [v.rule_id for v in check_facts_against_plan(facts, scene, proj)]
+        self.assertEqual(ids, ["FACT_PLAN_EVENT_MISSING"])
+
+    def test_secret_repeat_by_content_and_follow_up_with_new_key(self) -> None:
+        ledger = _ledger_after_ch1()  # [潘的身份] 潘怀安是通缉犯
+        same_content_new_key = _ch2(
+            revealed_secrets=[{"key": "通缉犯身份", "content": "潘怀安是通缉犯", "first_time": True}]
+        )
+        self.assertEqual(
+            [v.rule_id for v in check_facts_against_ledger(same_content_new_key, ledger)], ["FACT_SECRET_REPEAT"]
+        )
+        # Trial chapter 30: a new detail about a revealed matter is not a repeat.
+        follow_up = _ch2(
+            revealed_secrets=[{"key": "潘的身份·后续", "content": "潘怀安当年替钱国栋顶了罪", "first_time": True}]
+        )
+        self.assertEqual(check_facts_against_ledger(follow_up, ledger), [])
+
+
 def _ledger_after_ch1() -> StoryFactLedger:
     return StoryFactLedger().apply(
         parse_chapter_facts_payload(
             facts_payload(
                 characters=[
-                    {"name": "陈屿", "status": "free", "location": "老街", "acted": True, "status_change": ""},
-                    {"name": "潘怀安", "status": "detained", "location": "警车", "acted": True, "status_change": "被铐走"},
+                    {"name": "陈屿", "aliases": [], "status": "free", "location": "老街", "acted": True, "status_change": ""},
+                    {"name": "潘怀安", "aliases": [], "status": "detained", "location": "警车", "acted": True, "status_change": "被铐走"},
                 ],
                 revealed_secrets=[{"key": "潘的身份", "content": "潘怀安是通缉犯", "first_time": True}],
             ),
@@ -333,10 +515,10 @@ class TestLedgerChecks(unittest.TestCase):
         self.assertEqual(check_facts_against_ledger(flashback, _ledger_after_ch1()), [])
 
     def test_detained_character_walking_free(self) -> None:
-        free_pan = [{"name": "潘怀安", "status": "free", "location": "夜市", "acted": True, "status_change": ""}]
+        free_pan = [{"name": "潘怀安", "aliases": [], "status": "free", "location": "夜市", "acted": True, "status_change": ""}]
         ids = [v.rule_id for v in check_facts_against_ledger(_ch2(characters=free_pan), _ledger_after_ch1())]
         self.assertEqual(ids, ["FACT_CHAR_STATE"])
-        released = [{"name": "潘怀安", "status": "free", "location": "夜市", "acted": True, "status_change": "取保候审被放出来"}]
+        released = [{"name": "潘怀安", "aliases": [], "status": "free", "location": "夜市", "acted": True, "status_change": "取保候审被放出来"}]
         self.assertEqual(check_facts_against_ledger(_ch2(characters=released), _ledger_after_ch1()), [])
 
     def test_item_teleport_secret_repeat_hook_drop_conflict(self) -> None:
@@ -563,8 +745,8 @@ class TestExtendVolumeReadsFactLedger(unittest.TestCase):
         ch1 = parse_chapter_facts_payload(
             facts_payload(
                 characters=[
-                    {"name": "许明远", "status": "free", "location": "交易所", "acted": True, "status_change": ""},
-                    {"name": "赵志强", "status": "detained", "location": "看守所", "acted": True, "status_change": "被带走"},
+                    {"name": "许明远", "aliases": [], "status": "free", "location": "交易所", "acted": True, "status_change": ""},
+                    {"name": "赵志强", "aliases": [], "status": "detained", "location": "看守所", "acted": True, "status_change": "被带走"},
                 ],
                 items=[],
                 open_hooks=[],

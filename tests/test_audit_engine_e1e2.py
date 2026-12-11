@@ -282,7 +282,8 @@ class TestAuditE2PaidResults(unittest.TestCase):
             self.assertTrue((Path(tmp) / "chapters" / "chapter_0001.txt").is_file())
             self.assertTrue(any("WRITER_TRUNCATED" in i.incident_id for i in engine.incidents))
 
-    def test_critic_llm_failure_degrades_and_keeps_chapter(self) -> None:
+    def test_critic_llm_failure_stops_chapter_without_fallback(self) -> None:
+        # Card F: a critic model error is not swallowed; the chapter is not locked.
         proj = _project()
         provider = _ScriptedProvider([_text(GOOD_TEXT)])
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,13 +291,25 @@ class TestAuditE2PaidResults(unittest.TestCase):
                 proj, provider, tmp, checker=_PassChecker(),
                 critic_polisher=_StubCriticPolisher(eval_exc=LLMRequestError("critic 502", status_code=502)),
             )
-            manifest = engine.run(target_chapters=[1])
-            self.assertIsNone(manifest["chapters"][0]["critic_evaluation"])
-            self.assertEqual(manifest["chapters"][0]["author_note"], "下一章见分晓！")
-            self.assertTrue((Path(tmp) / "chapters" / "chapter_0001.txt").is_file())
+            with self.assertRaises(LLMRequestError):
+                engine.run(target_chapters=[1])
+            self.assertFalse((Path(tmp) / "chapters" / "chapter_0001.txt").exists())
             self.assertTrue(any("CRITIC_FAILED" in i.incident_id for i in engine.incidents))
 
-    def test_author_note_failure_degrades_to_empty(self) -> None:
+    def test_author_note_llm_failure_stops_chapter(self) -> None:
+        proj = _project()
+        provider = _ScriptedProvider([_text(GOOD_TEXT)])
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = NovelGenerationEngine(
+                proj, provider, tmp, checker=_PassChecker(),
+                critic_polisher=_StubCriticPolisher(note_exc=LLMRequestError("note 502", status_code=502)),
+            )
+            with self.assertRaises(LLMRequestError):
+                engine.run(target_chapters=[1])
+            self.assertFalse((Path(tmp) / "chapters" / "chapter_0001.txt").exists())
+            self.assertTrue(any("AUTHOR_NOTE_FAILED" in i.incident_id for i in engine.incidents))
+
+    def test_author_note_rule_violation_degrades_to_empty(self) -> None:
         proj = _project()
         provider = _ScriptedProvider([_text(GOOD_TEXT)])
         with tempfile.TemporaryDirectory() as tmp:
@@ -310,9 +323,9 @@ class TestAuditE2PaidResults(unittest.TestCase):
                 (Path(tmp) / "chapters" / "chapter_0001.meta.json").read_text(encoding="utf-8")
             )
             self.assertEqual(meta["author_note"], "")
-            self.assertTrue(any("AUTHOR_NOTE_FAILED" in i.incident_id for i in engine.incidents))
+            self.assertTrue(any("AUTHOR_NOTE_REJECTED" in i.incident_id for i in engine.incidents))
             incidents = (Path(tmp) / "audit" / "incidents.jsonl").read_text(encoding="utf-8")
-            self.assertIn("AUTHOR_NOTE_FAILED", incidents)
+            self.assertIn("AUTHOR_NOTE_REJECTED", incidents)
 
     def test_critic_out_of_range_weak_index_filtered(self) -> None:
         draft = "陈牧推门而入。\n\n他把合同放在桌上。\n\n他拿起印章盖了下去。"

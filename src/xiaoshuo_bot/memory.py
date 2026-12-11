@@ -44,6 +44,27 @@ def _truncate(text: str, max_len: int) -> str:
     return s[: max_len - 1] + "…"
 
 
+def _fit_whole_lines(title: str, lines: List[str], budget: int) -> str:
+    """Keep whole lines (newest last) within ``budget``; say how many older ones were left out.
+
+    Card F: memory entries are never cut mid-sentence. When the block is too long, the oldest
+    entries are omitted whole and the block says so.
+    """
+    kept: List[str] = []
+    used = len(title) + 1
+    for line in reversed(lines):
+        omitted = len(lines) - len(kept) - 1
+        note_len = len(f"（已省略较早的 {omitted} 条）") + 1 if omitted else 0
+        if used + len(line) + 1 + note_len > budget:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    kept.reverse()
+    omitted = len(lines) - len(kept)
+    body = ([f"（已省略较早的 {omitted} 条）"] if omitted else []) + kept
+    return title + "\n" + "\n".join(body)
+
+
 def _dedupe_list(items: Iterable[str]) -> List[str]:
     seen: set[str] = set()
     out: List[str] = []
@@ -570,13 +591,10 @@ class MemoryPyramid:
         # L1: Recent 5 chapters
         if self.l1_recent:
             l1_lines: List[str] = []
-            per_ch_cap = max(120, (l1_budget - 24) // len(self.l1_recent))
             for entry in self.l1_recent:
                 day_tag = f"（第{entry.virtual_day}天，距今{current_virtual_day - entry.virtual_day}天）"
-                line = _truncate(f"- 第{entry.chapter}章{day_tag}：{entry.summary}", per_ch_cap)
-                l1_lines.append(line)
-            l1_block = "### [L1 近五章摘要]\n" + "\n".join(l1_lines)
-            sections.append(_truncate(l1_block, l1_budget))
+                l1_lines.append(f"- 第{entry.chapter}章{day_tag}：{entry.summary}")
+            sections.append(_fit_whole_lines("### [L1 近五章摘要]", l1_lines, l1_budget))
 
         # L2: Recent 10-chapter stage chronicles (+ unmerged staging chapters not in L1)
         l1_chapters = {e.chapter for e in self.l1_recent}
@@ -602,14 +620,13 @@ class MemoryPyramid:
                 f"- 第{st_temp.start_chapter}-{st_temp.end_chapter}章近期阶段{day_tag}：{st_temp.summary}"
             )
         if l2_lines:
-            per_l2 = max(120, (l2_budget - 24) // len(l2_lines))
-            trimmed_l2 = [_truncate(ln, per_l2) for ln in l2_lines]
-            sections.append(_truncate("### [L2 十章阶段纪要]\n" + "\n".join(trimmed_l2), l2_budget))
+            sections.append(_fit_whole_lines("### [L2 十章阶段纪要]", l2_lines, l2_budget))
 
         # L3: Grand 100-chapter volume chronicles
         if self.l3_volumes:
+            # Every volume stays listed (the book's whole arc); each gets an equal share.
             vol_lines: List[str] = []
-            per_vol = max(80, (l3_budget - 24) // len(self.l3_volumes))
+            per_vol = max(40, (l3_budget - 24) // len(self.l3_volumes) - 1)
             for vol in self.l3_volumes:
                 day_tag = (
                     f"（第{vol.start_day}–{vol.end_day}天）"
@@ -617,17 +634,15 @@ class MemoryPyramid:
                     else ""
                 )
                 vol_lines.append(
-                    _truncate(
-                        f"- 第{vol.start_chapter}-{vol.end_chapter}章大卷{day_tag}：{vol.summary}",
-                        per_vol,
-                    )
+                    _truncate(f"- 第{vol.start_chapter}-{vol.end_chapter}章大卷{day_tag}：{vol.summary}", per_vol)
                 )
-            sections.append(_truncate("### [L3 百章大卷纪要]\n" + "\n".join(vol_lines), l3_budget))
+            sections.append(_fit_whole_lines("### [L3 百章大卷纪要]", vol_lines, l3_budget))
 
-        compiled = "\n\n".join(sections)
-        if len(compiled) > budget:
-            compiled = _truncate(compiled, budget)
-        return compiled
+        # Each section fits its own sub-budget; drop whole sections (oldest tier first) if the
+        # separators still push the total over, rather than cutting text mid-sentence.
+        while sections and len("\n\n".join(sections)) > budget:
+            sections.pop()
+        return "\n\n".join(sections)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

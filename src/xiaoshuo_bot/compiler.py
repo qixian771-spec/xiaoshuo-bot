@@ -11,6 +11,7 @@ from .models import NovelProject, ScanReport, SceneOutline, StyleProfile
 from .opening_rules import writer_directives
 from .sanitizers import FICTIONALIZATION_MAP
 from .state import WorldStateManager
+from .ledger_audit import _classify_ledger_key
 from .story_facts import StoryFactLedger
 
 _KEY_FICTIONALIZATION_PAIRS: Tuple[Tuple[str, str], ...] = (
@@ -186,6 +187,7 @@ class PromptCompiler:
         self,
         scene: SceneOutline,
         state: WorldStateManager,
+        fact_ledger: Optional[StoryFactLedger] = None,
     ) -> str:
         lines: List[str] = []
 
@@ -214,6 +216,11 @@ class PromptCompiler:
                 for m in scene.ledger_mutations
             ]
             lines.append(f"- **本章预定账本变动**：{'；'.join(mut_strs)}")
+            if any(_classify_ledger_key(m.ledger_key) == "cash" for m in scene.ledger_mutations):
+                lines.append(
+                    "- **现金对账**：主角现金的增减必须在正文里写成实际到账/付出的具体金额，"
+                    "合计正好等于上面的预定变动；只谈到、许诺、没到账的钱不算。"
+                )
 
         # Dimension 3: Expectation countdowns
         active_exps = state.get_active_expectations()
@@ -240,10 +247,23 @@ class PromptCompiler:
             lines.append(f"- **本章期待感指令**：{'；'.join(dir_strs)}")
 
         # Dimension 4: Virtual calendar, injuries, and consecutive location count
-        lines.append(
-            f"- **虚拟时间与季节**：{state.virtual_date_label}（第 {state.virtual_day} 天，"
-            f"季节：{state.virtual_season}，本章推进 {scene.calendar_days_elapsed} 天，严禁季节服装穿帮）"
-        )
+        if fact_ledger is not None and fact_ledger.clock is not None:
+            # The prose clock is the calendar: the outline's day count is not shown, so the
+            # writer continues from where the last chapter actually ended.
+            lines.append(
+                f"- **虚拟时间与季节**：故事第 {fact_ledger.clock.day} 天，上章结束于{fact_ledger.clock.label()}"
+                f"（季节：{state.virtual_season}）。本章时间从这里接着往下写，过了几天就在正文里写明，严禁季节服装穿帮"
+            )
+        elif fact_ledger is not None:
+            lines.append(
+                f"- **虚拟时间与季节**：正文尚未写定故事时钟（季节：{state.virtual_season}），"
+                "本章写清是哪一天、什么时候，严禁季节服装穿帮"
+            )
+        else:
+            lines.append(
+                f"- **虚拟时间与季节**：{state.virtual_date_label}（第 {state.virtual_day} 天，"
+                f"季节：{state.virtual_season}，本章推进 {scene.calendar_days_elapsed} 天，严禁季节服装穿帮）"
+            )
 
         if state.unhealed_injuries:
             inj_parts: List[str] = []
@@ -373,7 +393,7 @@ class PromptCompiler:
         character_traits = self._format_character_section(
             scene, state, pov_mode, cooling_by_char=cooling_by_char
         )
-        world_state_5d = self._format_world_state_5d(scene, state)
+        world_state_5d = self._format_world_state_5d(scene, state, fact_ledger)
 
         # Format [Current_Asset_State]
         asset_blocks: List[str] = []

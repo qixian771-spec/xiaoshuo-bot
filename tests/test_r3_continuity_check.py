@@ -259,6 +259,18 @@ class TestR3ContinuitySliceAndDeterministicChecks(unittest.TestCase):
             run_deterministic_continuity_check("not-a-slice")  # type: ignore[arg-type]
 
 
+class TestR3TimeBuckets(unittest.TestCase):
+    def test_bare_clock_time_is_not_night(self) -> None:
+        # Trial chapter 24: "九点二十" in the morning was read as night.
+        from xiaoshuo_bot.continuity import _detect_time_buckets
+
+        self.assertEqual(_detect_time_buckets("九点二十，他推开营业厅的门。")[0], set())
+        self.assertEqual(_detect_time_buckets("上午九点二十，他推开营业厅的门。")[0], {"morning"})
+        self.assertEqual(_detect_time_buckets("十点了，银行还没开门。")[0], set())
+        self.assertEqual(_detect_time_buckets("晚上十点，巷子里没人。")[0], {"night"})
+        self.assertEqual(_detect_time_buckets("深夜十一点，他还在对账。")[0], {"night"})
+
+
 class TestR3CompilerBidirectionalRepairConstraints(unittest.TestCase):
     def test_omitting_new_params_is_100_percent_identical_to_legacy_output(self) -> None:
         proj = _build_compiler_project()
