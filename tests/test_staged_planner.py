@@ -1097,6 +1097,61 @@ class TestStagedExtendAndFinalePlanner(unittest.TestCase):
             "volume": volume,
         }
 
+    def test_cli_extend_prints_result_summary_instead_of_crashing(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        from xiaoshuo_bot import cli
+
+        class _ExtendLLM(LLMProvider):
+            def generate(self, request: LLMRequest) -> LLMResponse:
+                meta = dict(request.metadata or {})
+                s_ch = int(meta["start_chapter"])
+                e_ch = int(meta["end_chapter"])
+                vol = int(meta["target_volume"])
+                scenes = [
+                    TestStagedExtendAndFinalePlanner._make_scene(
+                        ch, volume=vol, polarity="burst" if ch % 2 == 1 else "neutral"
+                    )
+                    for ch in range(s_ch, e_ch + 1)
+                ]
+                for scene in scenes:
+                    scene["location_id"] = f"exchange_room_{scene['chapter']}"
+                payload: Dict[str, Any] = {
+                    "scenes": scenes,
+                    "map_name": "京州国际金融交易所",
+                    "location_id": "jingzhou_exchange",
+                    "soft_identity_reboot": "以独立清算顾问身份空降京州总行",
+                    "volume_cap_locks": [
+                        {"ledger_key": "cash", "volume": vol, "max_value": 5_000_000_000.0, "unit": "元"}
+                    ],
+                }
+                return LLMResponse(
+                    request_id=request.request_id,
+                    content=json.dumps(payload, ensure_ascii=False),
+                    model="fake-planner",
+                    provider="fake",
+                )
+
+        tmp = Path(tempfile.mkdtemp(prefix="xsb_cli_extend_"))
+        try:
+            proj_dir = self._create_vol1_project(tmp / "cli_ext_book", num_chapters=60)
+            out = io.StringIO()
+            with mock.patch.object(cli, "_build_text_provider", return_value=_ExtendLLM()):
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(["extend", "--project", str(proj_dir), "--batch-size", "5"])
+            self.assertEqual(rc, 0)
+            printed = json.loads(out.getvalue())
+            self.assertEqual(printed["start_chapter"], 61)
+            self.assertEqual(printed["end_chapter"], 65)
+            self.assertEqual(printed["new_map_location_id"], "jingzhou_exchange")
+            self.assertTrue(Path(printed["volume_file_path"]).is_file())
+            self.assertEqual(printed["new_volume_cap_locks"][0]["ledger_key"], "cash")
+            self.assertNotIn("project", printed)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_p1_6_extend_volume_staged_25_chapters_splits_3_batches_and_loads_cleanly(self) -> None:
         class _StagedExtendLLM(LLMProvider):
             def __init__(self) -> None:

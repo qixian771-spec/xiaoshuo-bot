@@ -1779,6 +1779,21 @@ class VolumeExtensionResult:
     volume_file_path: Path
     attempts_used: int
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "project_dir": str(self.project_dir),
+            "volume_index": self.volume_index,
+            "start_chapter": self.start_chapter,
+            "end_chapter": self.end_chapter,
+            "triggered_map_change": self.triggered_map_change,
+            "new_map_name": self.new_map_name,
+            "new_map_location_id": self.new_map_location_id,
+            "soft_identity_reboot": self.soft_identity_reboot,
+            "new_volume_cap_locks": [lock.to_dict() for lock in self.new_volume_cap_locks],
+            "volume_file_path": str(self.volume_file_path),
+            "attempts_used": self.attempts_used,
+        }
+
 
 @dataclass
 class FinaleVolumeResult:
@@ -1791,6 +1806,18 @@ class FinaleVolumeResult:
     fulfilled_expectation_ids: List[str]
     volume_file_path: Path
     attempts_used: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "project_dir": str(self.project_dir),
+            "volume_index": self.volume_index,
+            "start_chapter": self.start_chapter,
+            "end_chapter": self.end_chapter,
+            "resolved_foreshadow_ids": list(self.resolved_foreshadow_ids),
+            "fulfilled_expectation_ids": list(self.fulfilled_expectation_ids),
+            "volume_file_path": str(self.volume_file_path),
+            "attempts_used": self.attempts_used,
+        }
 
 
 class AutoNovelPlanner:
